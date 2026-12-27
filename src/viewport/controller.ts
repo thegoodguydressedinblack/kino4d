@@ -14,14 +14,13 @@ import {
   v3Copy,
   v3Cross,
   v3Dist,
-  v3Dot,
   v3Len,
   v3Norm,
   v3Scale,
   v3Sub,
   DEG2RAD,
 } from '../core/math';
-import { ComponentMode, PolyMesh, edgeKey, parseEdgeKey } from '../core/polymesh';
+import { ComponentMode, PolyMesh, parseEdgeKey } from '../core/polymesh';
 import { SceneManager, SceneNode } from '../core/scene';
 import {
   applyLoopCut,
@@ -30,7 +29,8 @@ import {
   extrudeSelection,
   insetFaces,
 } from '../core/ops';
-import { GizmoAxis, GizmoMode, OverlayState, ViewportPane, ViewportRenderer } from './renderer';
+import { UNIT_TO_CM } from '../core/coords';
+import { CameraState, GizmoAxis, GizmoMode, OverlayState, ViewportPane, ViewportRenderer } from './renderer';
 
 export type ActiveTool =
   | 'live_select'
@@ -75,12 +75,22 @@ export interface MarqueeRect {
   y1: number;
 }
 
+/** Tracks the last live interactive operation so Attribute Manager sliders update it in real time (just like C4D!) */
+export interface LiveLastOp {
+  kind: 'extrude' | 'inset' | 'bevel' | 'loop_cut';
+  nodeId: string;
+  mode: ComponentMode;
+  baseMesh: PolyMesh;
+  loopEdgeKey?: string;
+}
+
 export class ViewportController {
   renderer: ViewportRenderer;
   scene: SceneManager;
 
   mode: ComponentMode = 'model';
   tool: ActiveTool = 'move';
+  lastNonSelectTool: ActiveTool = 'move';
   coordSpace: 'world' | 'object' = 'world';
   axisLocks = { x: true, y: true, z: true };
   axisEditMode = false; // Cinema 4D 'L' key!
@@ -103,7 +113,7 @@ export class ViewportController {
     subdivSmooth: false,
     solidifyThickness: 0.12,
     snapEnabled: false,
-    snapStep: 0.25,
+    snapStep: 0.1, // 10 cm!
   };
 
   // Held navigation keys (Cinema 4D signature 1=Pan, 2=Zoom, 3=Orbit!)
@@ -114,18 +124,18 @@ export class ViewportController {
   liveCursor: { x: number; y: number } | null = null;
   dragHudText: string | null = null;
   splinePenPoints: Vec3[] = [];
+  cameraPivotCross: Vec3 | null = null;
+  liveLastOp: LiveLastOp | null = null;
 
   // Hover state
   private hoverAxis: GizmoAxis = null;
   private activeAxis: GizmoAxis = null;
-  private hoverEdgeKey: string | null = null;
-  private hoverFaceId: number | null = null;
-  private hoverVertId: number | null = null;
   private hoverEdgePositions: Float32Array | null = null;
   private hoverFacePositions: Float32Array | null = null;
   private hoverPointPosition: Vec3 | null = null;
   private loopCutSegments: Float32Array | null = null;
   private loopCutEdgeKey: string | null = null;
+  private loopCutHoverT = 0.5;
 
   // Dragging state machine
   private dragKind:
@@ -133,7 +143,9 @@ export class ViewportController {
     | 'cam_orbit'
     | 'cam_pan'
     | 'cam_zoom'
+    | 'mmb_maybe_toggle'
     | 'gizmo'
+    | 'empty_maybe_transform'
     | 'marquee'
     | 'live_paint'
     | 'tool_interactive' = null;
@@ -142,8 +154,14 @@ export class ViewportController {
   private dragStartY = 0;
   private dragLastX = 0;
   private dragLastY = 0;
+  private dragMoved = false;
   private dragShift = false;
   private dragCtrl = false;
+
+  // Double-click detection
+  private lastClickTime = 0;
+  private lastClickX = 0;
+  private lastClickY = 0;
 
   // Gizmo drag backup
   private gizmoStartPos: Vec3 = [0, 0, 0];
@@ -159,12 +177,59 @@ export class ViewportController {
   private toolNodeId: string | null = null;
 
   onUpdate: () => void;
+  onContextMenu?: (clientX: number, clientY: number) => void;
+  onToast?: (msg: string) => void;
 
   constructor(renderer: ViewportRenderer, scene: SceneManager, onUpdate: () => void) {
     this.renderer = renderer;
     this.scene = scene;
     this.onUpdate = onUpdate;
     this.bindEvents();
+  }
+
+  /** Called directly when the user drags on Cinema 4D's top-right viewport corner Pan/Zoom/Orbit icons! */
+  startIconCameraDrag(kind: 'cam_pan' | 'cam_zoom' | 'cam_orbit', camId: CameraState['id'], e: PointerEvent): void {
+    e.preventDefault();
+    e.stopPropagation();
+    const pane = this.renderer.activePanes.find(p => p.cam.id === camId) ?? this.renderer.activePanes[0];
+    if (!pane) return;
+    const { x, y } = this.getCanvasXY(e);
+    this.dragPane = pane;
+    this.dragStartX = this.dragLastX = x;
+    this.dragStartY = this.dragLastY = y;
+    this.dragMoved = true;
+    this.dragKind = kind === 'cam_orbit' && pane.cam.ortho ? 'cam_pan' : kind;
+    this.cameraPivotCross = null; // Icon nav orbits/zooms around view center (exact C4D spec!)
+    this.onUpdate();
+  }
+
+  clearLiveLastOp(): void {
+    this.liveLastOp = null;
+  }
+
+  /** Re-applies the active live Extrude / Inset / Bevel / Loop Cut when user adjusts Attribute Manager sliders! */
+  reapplyLiveLastOp(): boolean {
+    if (!this.liveLastOp) return false;
+    const node = this.scene.nodes.get(this.liveLastOp.nodeId);
+    if (!node || node.kind !== 'poly') {
+      this.liveLastOp = null;
+      return false;
+    }
+    const working = this.liveLastOp.baseMesh.clone();
+    const ts = this.toolSettings;
+    if (this.liveLastOp.kind === 'extrude') {
+      extrudeSelection(working, this.liveLastOp.mode, ts.extrudeOffset, ts.extrudePreserveGroups);
+    } else if (this.liveLastOp.kind === 'inset') {
+      insetFaces(working, Math.max(0.005, ts.insetOffset), ts.insetPreserveGroups);
+    } else if (this.liveLastOp.kind === 'bevel') {
+      bevelSelection(working, this.liveLastOp.mode, Math.max(0.005, ts.bevelOffset), ts.bevelSubdiv, ts.bevelDepth);
+    } else if (this.liveLastOp.kind === 'loop_cut' && this.liveLastOp.loopEdgeKey) {
+      applyLoopCut(working, this.liveLastOp.loopEdgeKey, ts.loopCutOffset, ts.loopCutCuts, ts.loopCutSymmetric);
+    }
+    node.polyMesh = working;
+    this.scene.notify();
+    this.onUpdate();
+    return true;
   }
 
   commitSplinePen(closed = false): boolean {
@@ -200,6 +265,7 @@ export class ViewportController {
       hoverPointPosition: this.hoverPointPosition,
       loopCutSegments: this.loopCutSegments,
       splinePenPoints: this.splinePenPoints.length > 0 ? this.splinePenPoints : null,
+      cameraPivotCross: this.cameraPivotCross,
       axisEditMode: this.axisEditMode,
     };
   }
@@ -303,13 +369,71 @@ export class ViewportController {
     return { x: e.clientX - rect.left, y: e.clientY - rect.top };
   }
 
+  /** Raycast scene meshes or ground workplane to find Cinema 4D's 3D yellow-cross cursor pivot! */
+  private pickWorldHitPoint(pane: ViewportPane, x: number, y: number): Vec3 | null {
+    let bestHit: Vec3 | null = null;
+    let bestDist = Infinity;
+    for (const node of this.scene.nodes.values()) {
+      if (!this.scene.isVisibleInEditor(node) || this.scene.isConsumedByGenerator(node)) continue;
+      const mesh = this.scene.getEvaluatedMesh(node);
+      if (!mesh) continue;
+      const hit = this.raycastMeshFace(pane, node, mesh, x, y);
+      if (hit) {
+        const d = v3Dist(pane.eye, hit.hitWorld);
+        if (d < bestDist) { bestDist = d; bestHit = hit.hitWorld; }
+      }
+    }
+    if (bestHit) return bestHit;
+    const invVP = m4Invert(pane.viewProj);
+    const ray = screenToRay(x, y, pane.x, pane.y, pane.w, pane.h, invVP);
+    const floorHit = rayPlane(ray, [0, 0, 0], [0, 1, 0]);
+    if (floorHit && v3Len(floorHit) < 40) return floorHit;
+    return null;
+  }
+
+  /** Smoothly shifts camera target to the 3D hit point WITHOUT jumping the camera view! */
+  private setCameraPivotToCursor(pane: ViewportPane, x: number, y: number): void {
+    const hit = this.pickWorldHitPoint(pane, x, y);
+    if (!hit) {
+      this.cameraPivotCross = v3Copy(pane.cam.target);
+      return;
+    }
+    this.cameraPivotCross = v3Copy(hit);
+    if (pane.cam.ortho) return;
+    // Keep exact eye position, re-aim target at hit point smoothly only when orbiting/zooming!
+    const eye = this.renderer.computeCameraEye(pane.cam);
+    const offset = v3Sub(eye, hit);
+    const dist = v3Len(offset);
+    if (dist > 0.25 && dist < 200) {
+      pane.cam.target = v3Copy(hit);
+      pane.cam.distance = dist;
+      pane.cam.pitch = Math.max(-1.53, Math.min(1.53, Math.asin(Math.max(-1, Math.min(1, offset[1] / dist)))));
+      pane.cam.yaw = Math.atan2(offset[0], offset[2]);
+    }
+  }
+
   private handleWheel(e: WheelEvent): void {
     e.preventDefault();
     const { x, y } = this.getCanvasXY(e);
     const pane = this.renderer.getPaneAt(x, y);
     if (!pane) return;
+
+    // In Cinema 4D Loop Cut (K~L): Mouse Wheel adjusts Number of Cuts on the fly!
+    if (this.tool === 'loop_cut' && this.mode !== 'model' && !e.altKey) {
+      const dir = e.deltaY < 0 ? 1 : -1;
+      this.toolSettings.loopCutCuts = Math.max(1, Math.min(10, this.toolSettings.loopCutCuts + dir));
+      if (this.liveLastOp?.kind === 'loop_cut') {
+        this.reapplyLiveLastOp();
+      } else {
+        this.updateHover(pane, x, y);
+      }
+      this.dragHudText = `Loop Cuts: ${this.toolSettings.loopCutCuts}`;
+      this.onUpdate();
+      return;
+    }
+
     const factor = Math.exp(e.deltaY * 0.0012);
-    pane.cam.distance = Math.max(0.4, Math.min(140, pane.cam.distance * factor));
+    pane.cam.distance = Math.max(0.35, Math.min(160, pane.cam.distance * factor));
     this.onUpdate();
   }
 
@@ -321,20 +445,40 @@ export class ViewportController {
     this.dragPane = pane;
     this.dragStartX = this.dragLastX = x;
     this.dragStartY = this.dragLastY = y;
+    this.dragMoved = false;
     this.dragShift = e.shiftKey;
     this.dragCtrl = e.ctrlKey || e.metaKey;
 
-    // 1. Cinema 4D Camera Navigation (1=Pan, 2=Zoom, 3=Orbit OR Alt+Mouse OR MiddleMouse)
-    if (this.heldNavKey === '1' || (e.altKey && e.button === 1) || (!e.altKey && e.button === 1)) {
+    // 1. Official Cinema 4D Camera Navigation:
+    // Pan: 1+LMB, Alt+MMB
+    if ((this.heldNavKey === '1' && e.button === 0) || (e.altKey && e.button === 1)) {
       this.dragKind = 'cam_pan';
       return;
     }
-    if (this.heldNavKey === '2' || (e.altKey && e.button === 2)) {
+    // Zoom: 2+LMB, 1+RMB (exact C4D!), Alt+RMB
+    if ((this.heldNavKey === '2' && e.button === 0) || (this.heldNavKey === '1' && e.button === 2) || (e.altKey && e.button === 2)) {
+      this.setCameraPivotToCursor(pane, x, y);
       this.dragKind = 'cam_zoom';
+      this.onUpdate();
       return;
     }
-    if (this.heldNavKey === '3' || (e.altKey && e.button === 0)) {
+    // Orbit: 3+LMB, Alt+LMB
+    if ((this.heldNavKey === '3' && e.button === 0) || (e.altKey && e.button === 0)) {
+      if (!pane.cam.ortho) this.setCameraPivotToCursor(pane, x, y);
       this.dragKind = pane.cam.ortho ? 'cam_pan' : 'cam_orbit';
+      this.onUpdate();
+      return;
+    }
+    // Middle Mouse Button (without Alt): Short Click = Toggle 1-View / 4-View Quad (exact C4D!), Drag = Pan!
+    if (e.button === 1) {
+      this.dragKind = 'mmb_maybe_toggle';
+      return;
+    }
+    // Right Mouse Button (without Alt or 1/2/3): Cinema 4D Viewport Modeling Context Menu!
+    if (e.button === 2) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.onContextMenu?.(e.clientX, e.clientY);
       return;
     }
     if (e.button !== 0) return;
@@ -348,9 +492,9 @@ export class ViewportController {
         pane.cam.id === 'right' ? [1, 0, 0] : [0, 1, 0];
       const hit = rayPlane(ray, [0, 0, 0], planeNormal);
       if (hit) {
-        const snap = (v: number) => this.toolSettings.snapEnabled ? Math.round(v / this.toolSettings.snapStep) * this.toolSettings.snapStep : v;
+        const useSnap = this.toolSettings.snapEnabled || e.shiftKey;
+        const snap = (v: number) => useSnap ? Math.round(v / this.toolSettings.snapStep) * this.toolSettings.snapStep : v;
         const pt: Vec3 = [snap(hit[0]), snap(hit[1]), snap(hit[2])];
-        // Close spline if clicking near first point (>= 3 pts)
         if (this.splinePenPoints.length >= 3) {
           const sp0 = projectToScreen(this.splinePenPoints[0], pane.viewProj, pane.x, pane.y, pane.w, pane.h);
           if (Math.hypot(x - sp0.x, y - sp0.y) < 14) {
@@ -364,20 +508,33 @@ export class ViewportController {
       return;
     }
 
-    // 2. Interactive Modeling Tools: Loop Cut (K~L)
+    // 2. Interactive Loop / Path Cut (K~L) — Dynamic cursor position + Live Post-Cut Slider!
     if (this.tool === 'loop_cut' && this.mode !== 'model') {
       const node = this.scene.getActiveNode();
       if (node && node.kind === 'poly' && node.polyMesh && this.loopCutEdgeKey) {
         this.scene.pushUndo();
-        applyLoopCut(
+        const baseSnap = node.polyMesh.clone();
+        const offset = e.shiftKey ? Math.round(this.loopCutHoverT * 10) / 10 : this.loopCutHoverT;
+        this.toolSettings.loopCutOffset = Number(offset.toFixed(3));
+        const ok = applyLoopCut(
           node.polyMesh,
           this.loopCutEdgeKey,
           this.toolSettings.loopCutOffset,
           this.toolSettings.loopCutCuts,
           this.toolSettings.loopCutSymmetric
         );
-        this.scene.notify();
-        this.onUpdate();
+        if (ok) {
+          this.liveLastOp = {
+            kind: 'loop_cut',
+            nodeId: node.id,
+            mode: this.mode,
+            baseMesh: baseSnap,
+            loopEdgeKey: this.loopCutEdgeKey,
+          };
+          this.dragHudText = null;
+          this.scene.notify();
+          this.onUpdate();
+        }
       }
       return;
     }
@@ -395,18 +552,18 @@ export class ViewportController {
           this.toolBaseMesh = node.polyMesh.clone();
           this.toolNodeId = node.id;
           this.dragKind = 'tool_interactive';
-          this.dragHudText = `${this.tool.toUpperCase()}: 0.00`;
+          this.dragHudText = `${this.tool.toUpperCase()}: 0.0 cm`;
           this.onUpdate();
           return;
         }
       }
     }
 
-    // 4. Transform Gizmo Hit Test
+    // 4. Transform Gizmo Hit Test (with Ctrl+Drag Extrude / Duplicate!)
     if (this.tool === 'move' || this.tool === 'rotate' || this.tool === 'scale') {
       const hitAxis = this.pickGizmoAxis(pane, x, y);
       if (hitAxis) {
-        this.beginGizmoDrag(pane, hitAxis, x, y);
+        this.beginGizmoDrag(pane, hitAxis, x, y, e.ctrlKey || e.metaKey);
         return;
       }
     }
@@ -436,8 +593,19 @@ export class ViewportController {
       return;
     }
 
-    // 8. Standard Click Selection (Object or Component)
-    this.executeClickSelect(pane, x, y, e.shiftKey, e.ctrlKey || e.metaKey);
+    // 8. Cinema 4D Drag-Anywhere in Empty Viewport for Move/Rotate/Scale!
+    // If the user drags > 4px -> transforms freely in camera plane / uniform scale!
+    // If the user clicks (< 4px) -> executes standard click selection (or double-click loop/shell)!
+    if (this.tool === 'move' || this.tool === 'rotate' || this.tool === 'scale') {
+      const gizmo = this.computeGizmoTransform();
+      if (gizmo) {
+        this.dragKind = 'empty_maybe_transform';
+        return;
+      }
+    }
+
+    // 9. Standard Click Selection (with Double-Click Loop / Connected Shell!)
+    this.handleClickOrDoubleClick(pane, x, y, e.shiftKey, e.ctrlKey || e.metaKey);
   }
 
   private handlePointerMove(e: PointerEvent): void {
@@ -446,11 +614,25 @@ export class ViewportController {
     const dy = y - this.dragLastY;
     this.dragLastX = x;
     this.dragLastY = y;
+    const totalMove = Math.hypot(x - this.dragStartX, y - this.dragStartY);
+    if (totalMove > 4) this.dragMoved = true;
 
     if (this.tool === 'live_select' && this.mode !== 'model') {
       this.liveCursor = { x, y };
     } else {
       this.liveCursor = null;
+    }
+
+    // Upgrade MMB click to Pan if dragged > 4px
+    if (this.dragKind === 'mmb_maybe_toggle' && totalMove > 4) {
+      this.dragKind = 'cam_pan';
+    }
+
+    // Upgrade Empty Viewport drag to Free Move / Uniform Scale / View Rotate (exact Cinema 4D!)
+    if (this.dragKind === 'empty_maybe_transform' && totalMove > 4 && this.dragPane) {
+      this.beginGizmoDrag(this.dragPane, 'free', this.dragStartX, this.dragStartY, this.dragCtrl);
+      this.updateGizmoDrag(this.dragPane, x, y, e.shiftKey);
+      return;
     }
 
     if (this.dragKind === 'cam_orbit' && this.dragPane) {
@@ -475,14 +657,15 @@ export class ViewportController {
     }
 
     if (this.dragKind === 'cam_zoom' && this.dragPane) {
-      const factor = Math.exp((dy - dx * 0.4) * 0.008);
-      this.dragPane.cam.distance = Math.max(0.4, Math.min(140, this.dragPane.cam.distance * factor));
+      // C4D Zoom: dragging RIGHT or UP zooms IN, dragging LEFT or DOWN zooms OUT!
+      const factor = Math.exp((dy - dx) * 0.0065);
+      this.dragPane.cam.distance = Math.max(0.35, Math.min(160, this.dragPane.cam.distance * factor));
       this.onUpdate();
       return;
     }
 
     if (this.dragKind === 'gizmo' && this.dragPane) {
-      this.updateGizmoDrag(this.dragPane, x, y);
+      this.updateGizmoDrag(this.dragPane, x, y, e.shiftKey);
       return;
     }
 
@@ -503,24 +686,25 @@ export class ViewportController {
       if (!node) return;
       const deltaPx = x - this.dragStartX;
       const rawVal = deltaPx * 0.006;
-      const val = this.toolSettings.snapEnabled
+      const useSnap = this.toolSettings.snapEnabled || e.shiftKey;
+      const val = useSnap
         ? Math.round(rawVal / this.toolSettings.snapStep) * this.toolSettings.snapStep
         : rawVal;
       const working = this.toolBaseMesh.clone();
       if (this.tool === 'extrude') {
         extrudeSelection(working, this.mode, val, this.toolSettings.extrudePreserveGroups);
         this.toolSettings.extrudeOffset = Number(val.toFixed(3));
-        this.dragHudText = `Extrude: ${val >= 0 ? '+' : ''}${val.toFixed(2)}`;
+        this.dragHudText = `Extrude: ${val >= 0 ? '+' : ''}${(val * UNIT_TO_CM).toFixed(1)} cm`;
       } else if (this.tool === 'inset') {
         const insetVal = Math.max(0.005, Math.abs(val));
         insetFaces(working, insetVal, this.toolSettings.insetPreserveGroups);
         this.toolSettings.insetOffset = Number(insetVal.toFixed(3));
-        this.dragHudText = `Inset: ${insetVal.toFixed(2)}`;
+        this.dragHudText = `Inset: ${(insetVal * UNIT_TO_CM).toFixed(1)} cm`;
       } else if (this.tool === 'bevel') {
         const bevVal = Math.max(0.005, Math.abs(val));
         bevelSelection(working, this.mode, bevVal, this.toolSettings.bevelSubdiv, this.toolSettings.bevelDepth);
         this.toolSettings.bevelOffset = Number(bevVal.toFixed(3));
-        this.dragHudText = `Bevel: ${bevVal.toFixed(2)} (Subdiv ${this.toolSettings.bevelSubdiv})`;
+        this.dragHudText = `Bevel: ${(bevVal * UNIT_TO_CM).toFixed(1)} cm (Subdiv ${this.toolSettings.bevelSubdiv})`;
       }
       node.polyMesh = working;
       this.scene.notify();
@@ -528,31 +712,61 @@ export class ViewportController {
       return;
     }
 
-    // Idle hover updates (Gizmo hover, Loop Cut preview, Component hover highlight)
+    // Idle hover updates (Gizmo hover, Dynamic Loop Cut preview, Component hover highlight)
     const pane = this.renderer.getPaneAt(x, y);
-    if (pane) this.updateHover(pane, x, y);
+    if (pane) this.updateHover(pane, x, y, e.shiftKey);
   }
 
   private handlePointerUp(_e: PointerEvent): void {
+    // Short Middle-Click toggles Single Viewport <-> 4-View Quad (exact Cinema 4D!)
+    if (this.dragKind === 'mmb_maybe_toggle' && this.dragPane) {
+      if (this.renderer.layout === 'quad') {
+        this.renderer.layout = this.dragPane.cam.id;
+      } else {
+        this.renderer.layout = 'quad';
+      }
+      this.dragKind = null;
+      this.onUpdate();
+      return;
+    }
+
+    // Click without drag in Move/Rotate/Scale -> Select / Double-Click!
+    if (this.dragKind === 'empty_maybe_transform' && this.dragPane) {
+      this.handleClickOrDoubleClick(this.dragPane, this.dragStartX, this.dragStartY, this.dragShift, this.dragCtrl);
+    }
+
     if (this.dragKind === 'marquee' && this.dragPane && this.marquee) {
       this.commitMarqueeSelection(this.dragPane, this.marquee, this.dragShift, this.dragCtrl);
       this.marquee = null;
     }
-    if (this.dragKind === 'tool_interactive') {
+
+    if (this.dragKind === 'tool_interactive' && this.toolBaseMesh && this.toolNodeId) {
+      // Store as Live Last Op so user can still fine-tune Offset/Subdiv/Depth in Attribute Manager!
+      if (this.tool === 'extrude' || this.tool === 'inset' || this.tool === 'bevel') {
+        this.liveLastOp = {
+          kind: this.tool,
+          nodeId: this.toolNodeId,
+          mode: this.mode,
+          baseMesh: this.toolBaseMesh,
+        };
+      }
       this.toolBaseMesh = null;
       this.toolNodeId = null;
       this.dragHudText = null;
     }
+
     if (this.dragKind === 'gizmo') {
       this.activeAxis = null;
       this.dragHudText = null;
       this.scene.notify();
     }
+
+    this.cameraPivotCross = null;
     this.dragKind = null;
     this.onUpdate();
   }
 
-  // ---- Gizmo Picking & Dragging ----
+  // ---- Gizmo Picking & Dragging (with Ctrl+Drag Extrude / Duplicate!) ----
 
   private pickGizmoAxis(pane: ViewportPane, x: number, y: number): GizmoAxis {
     const gizmo = this.computeGizmoTransform();
@@ -565,7 +779,6 @@ export class ViewportController {
     const gMode = this.tool;
 
     if (gMode === 'move' || gMode === 'scale') {
-      // Check planar handles first
       const pSize = s * 0.28;
       const planes: { id: GizmoAxis; d1: Vec3; d2: Vec3 }[] = [
         { id: 'xy', d1: axX, d2: axY },
@@ -578,7 +791,6 @@ export class ViewportController {
         if (Math.hypot(x - m2.x, y - m2.y) < 12) return pl.id;
       }
 
-      // Check axis shafts
       const candidates: { id: GizmoAxis; dir: Vec3 }[] = [
         { id: 'x', dir: axX },
         { id: 'y', dir: axY },
@@ -621,12 +833,36 @@ export class ViewportController {
     return null;
   }
 
-  private beginGizmoDrag(pane: ViewportPane, axis: GizmoAxis, x: number, y: number): void {
-    const node = this.scene.getActiveNode();
-    const gizmo = this.computeGizmoTransform();
+  private beginGizmoDrag(pane: ViewportPane, axis: GizmoAxis, x: number, y: number, ctrlHeld = false): void {
+    let node = this.scene.getActiveNode();
+    let gizmo = this.computeGizmoTransform();
     if (!node || !gizmo) return;
 
-    this.scene.pushUndo();
+    this.liveLastOp = null;
+
+    // Iconic Cinema 4D Ctrl+Drag!
+    if (ctrlHeld) {
+      if (this.mode === 'model') {
+        // Ctrl+Drag in Model Mode duplicates the object seamlessly!
+        const dup = this.scene.duplicateSelectedNode();
+        if (dup) {
+          dup.pos = v3Copy(node.pos); // keep exact starting spot for smooth drag
+          node = dup;
+          this.onToast?.('Ctrl+Drag: Objekt dupliziert');
+        }
+      } else if (node.kind === 'poly' && node.polyMesh && (this.mode === 'polygon' || this.mode === 'edge')) {
+        // Ctrl+Drag in Polygon/Edge Mode extrudes a zero-offset shell & drags it immediately!
+        this.scene.pushUndo();
+        if (extrudeSelection(node.polyMesh, this.mode, 0, true)) {
+          this.onToast?.('Ctrl+Drag: Extrude gestartet');
+        }
+      }
+      gizmo = this.computeGizmoTransform();
+      if (!gizmo) return;
+    } else {
+      this.scene.pushUndo();
+    }
+
     this.dragKind = 'gizmo';
     this.activeAxis = axis;
     this.gizmoOriginStart = v3Copy(gizmo.pos);
@@ -668,7 +904,7 @@ export class ViewportController {
     }
   }
 
-  private updateGizmoDrag(pane: ViewportPane, x: number, y: number): void {
+  private updateGizmoDrag(pane: ViewportPane, x: number, y: number, shiftQuantize = false): void {
     const node = this.scene.getActiveNode();
     const gizmo = this.computeGizmoTransform();
     if (!node || !gizmo || !this.activeAxis) return;
@@ -676,7 +912,8 @@ export class ViewportController {
     const invVP = m4Invert(pane.viewProj);
     const ray = screenToRay(x, y, pane.x, pane.y, pane.w, pane.h, invVP);
     const [axX, axY, axZ] = gizmo.axes;
-    const snap = (v: number, step: number) => this.toolSettings.snapEnabled ? Math.round(v / step) * step : v;
+    const useSnap = this.toolSettings.snapEnabled || shiftQuantize;
+    const snap = (v: number, step: number) => useSnap ? Math.round(v / step) * step : v;
 
     if (this.tool === 'move') {
       let worldDelta: Vec3 = [0, 0, 0];
@@ -685,7 +922,7 @@ export class ViewportController {
         const t = closestPointOnAxis(ray, this.gizmoOriginStart, dir);
         const dt = snap(t - this.gizmoStartAxisT, this.toolSettings.snapStep);
         worldDelta = v3Scale(dir, dt);
-        this.dragHudText = `Move ${this.activeAxis.toUpperCase()}: ${dt >= 0 ? '+' : ''}${dt.toFixed(2)}`;
+        this.dragHudText = `Move ${this.activeAxis.toUpperCase()}: ${dt >= 0 ? '+' : ''}${(dt * UNIT_TO_CM).toFixed(1)} cm`;
       } else {
         const planeNormal =
           this.activeAxis === 'xy' ? axZ :
@@ -700,7 +937,7 @@ export class ViewportController {
             this.axisLocks.y ? snap(worldDelta[1], this.toolSettings.snapStep) : 0,
             this.axisLocks.z ? snap(worldDelta[2], this.toolSettings.snapStep) : 0,
           ];
-          this.dragHudText = `Move: ${worldDelta[0].toFixed(2)}, ${worldDelta[1].toFixed(2)}, ${worldDelta[2].toFixed(2)}`;
+          this.dragHudText = `Move: ${(worldDelta[0] * UNIT_TO_CM).toFixed(1)}, ${(worldDelta[1] * UNIT_TO_CM).toFixed(1)}, ${(worldDelta[2] * UNIT_TO_CM).toFixed(1)} cm`;
         }
       }
 
@@ -738,18 +975,18 @@ export class ViewportController {
     } else if (this.tool === 'rotate') {
       const degRaw = (x - this.dragStartX) * 0.65;
       const deg = snap(degRaw, 5);
-      this.dragHudText = `Rotate ${this.activeAxis.toUpperCase()}: ${deg >= 0 ? '+' : ''}${deg.toFixed(1)}°`;
+      const axis = this.activeAxis === 'free' ? 'y' : this.activeAxis;
+      this.dragHudText = `Rotate ${axis.toUpperCase()}: ${deg >= 0 ? '+' : ''}${deg.toFixed(1)}°`;
       if (this.mode === 'model') {
-        // C4D HPB: [0]=H (Y), [1]=P (X), [2]=B (Z)
         node.rot = v3Copy(this.gizmoStartRot);
-        if (this.activeAxis === 'y') node.rot[0] = this.gizmoStartRot[0] + deg;
-        if (this.activeAxis === 'x') node.rot[1] = this.gizmoStartRot[1] + deg;
-        if (this.activeAxis === 'z') node.rot[2] = this.gizmoStartRot[2] + deg;
+        if (axis === 'y') node.rot[0] = this.gizmoStartRot[0] + deg;
+        if (axis === 'x') node.rot[1] = this.gizmoStartRot[1] + deg;
+        if (axis === 'z') node.rot[2] = this.gizmoStartRot[2] + deg;
       } else if (node.kind === 'poly' && node.polyMesh) {
         const wm = this.scene.getWorldMatrix(node);
         const invWm = m4Invert(wm);
         const centerLocal = m4TransformPoint(invWm, this.gizmoOriginStart);
-        const worldAxis = this.activeAxis === 'x' ? axX : this.activeAxis === 'y' ? axY : axZ;
+        const worldAxis = axis === 'x' ? axX : axis === 'y' ? axY : axZ;
         const localAxis = v3Norm(m4TransformDir(invWm, worldAxis));
         const rotMat = m4RotateAxis(localAxis, deg * DEG2RAD);
         for (const [vid, origP] of this.gizmoStartVerts) {
@@ -764,10 +1001,11 @@ export class ViewportController {
     } else if (this.tool === 'scale') {
       const rawFactor = Math.max(0.05, 1 + (x - this.dragStartX) * 0.008);
       const factor = snap(rawFactor, 0.05);
-      this.dragHudText = `Scale ${this.activeAxis.toUpperCase()}: ${(factor * 100).toFixed(0)}%`;
-      const sx = (this.activeAxis === 'x' || this.activeAxis === 'xy' || this.activeAxis === 'xz' || this.activeAxis === 'free') ? factor : 1;
-      const sy = (this.activeAxis === 'y' || this.activeAxis === 'xy' || this.activeAxis === 'yz' || this.activeAxis === 'free') ? factor : 1;
-      const sz = (this.activeAxis === 'z' || this.activeAxis === 'xz' || this.activeAxis === 'yz' || this.activeAxis === 'free') ? factor : 1;
+      const a = this.activeAxis;
+      this.dragHudText = `Scale ${a === 'free' ? 'Uniform' : a.toUpperCase()}: ${(factor * 100).toFixed(0)}%`;
+      const sx = (a === 'x' || a === 'xy' || a === 'xz' || (a === 'free' && this.axisLocks.x)) ? factor : 1;
+      const sy = (a === 'y' || a === 'xy' || a === 'yz' || (a === 'free' && this.axisLocks.y)) ? factor : 1;
+      const sz = (a === 'z' || a === 'xz' || a === 'yz' || (a === 'free' && this.axisLocks.z)) ? factor : 1;
 
       if (this.mode === 'model') {
         node.scale = [this.gizmoStartScale[0] * sx, this.gizmoStartScale[1] * sy, this.gizmoStartScale[2] * sz];
@@ -788,7 +1026,47 @@ export class ViewportController {
     this.onUpdate();
   }
 
-  // ---- Picking & Selection ----
+  // ---- Picking & Double-Click Selection ----
+
+  private handleClickOrDoubleClick(pane: ViewportPane, x: number, y: number, shift: boolean, ctrl: boolean): void {
+    const now = performance.now();
+    const isDbl = (now - this.lastClickTime < 340) && Math.hypot(x - this.lastClickX, y - this.lastClickY) < 8;
+    this.lastClickTime = now;
+    this.lastClickX = x;
+    this.lastClickY = y;
+
+    if (isDbl && this.mode !== 'model') {
+      const node = this.scene.getActiveNode();
+      if (node && node.kind === 'poly' && node.polyMesh) {
+        const mesh = node.polyMesh;
+        if (this.mode === 'edge') {
+          const hit = this.pickNearestEdge(pane, node, mesh, x, y);
+          if (hit) {
+            const loop = mesh.getEdgeLoop(hit.key);
+            if (!shift && !ctrl) mesh.selectedEdges.clear();
+            for (const k of loop) { if (ctrl) mesh.selectedEdges.delete(k); else mesh.selectedEdges.add(k); }
+            mesh.version++;
+            this.scene.notify();
+            this.onUpdate();
+            return;
+          }
+        } else if (this.mode === 'polygon') {
+          const hit = this.raycastMeshFace(pane, node, mesh, x, y);
+          if (hit) {
+            const shell = mesh.getConnectedFaces(hit.faceId);
+            if (!shift && !ctrl) mesh.selectedFaces.clear();
+            for (const f of shell) { if (ctrl) mesh.selectedFaces.delete(f); else mesh.selectedFaces.add(f); }
+            mesh.version++;
+            this.scene.notify();
+            this.onUpdate();
+            return;
+          }
+        }
+      }
+    }
+
+    this.executeClickSelect(pane, x, y, shift, ctrl);
+  }
 
   private raycastMeshFace(pane: ViewportPane, node: SceneNode, mesh: PolyMesh, x: number, y: number): { faceId: number; t: number; hitWorld: Vec3 } | null {
     const invVP = m4Invert(pane.viewProj);
@@ -870,7 +1148,6 @@ export class ViewportController {
 
   private executeClickSelect(pane: ViewportPane, x: number, y: number, shift: boolean, ctrl: boolean): void {
     if (this.mode === 'model') {
-      // Pick closest object in scene
       let bestNodeId: string | null = null;
       let bestDist = Infinity;
       for (const node of this.scene.nodes.values()) {
@@ -1074,7 +1351,7 @@ export class ViewportController {
     this.scene.notify();
   }
 
-  private updateHover(pane: ViewportPane, x: number, y: number): void {
+  private updateHover(pane: ViewportPane, x: number, y: number, shiftSnap = false): void {
     const prevAxis = this.hoverAxis;
     this.hoverAxis = (this.tool === 'move' || this.tool === 'rotate' || this.tool === 'scale')
       ? this.pickGizmoAxis(pane, x, y)
@@ -1090,13 +1367,19 @@ export class ViewportController {
     if (node && node.kind === 'poly' && node.polyMesh && this.mode !== 'model') {
       const mesh = node.polyMesh;
       if (this.tool === 'loop_cut') {
-        const hit = this.pickNearestEdge(pane, node, mesh, x, y, 22);
+        const hit = this.pickNearestEdge(pane, node, mesh, x, y, 24);
         if (hit) {
           this.loopCutEdgeKey = hit.key;
+          const clampedT = Math.max(0.03, Math.min(0.97, hit.t));
+          const displayT = shiftSnap ? Math.max(0.1, Math.min(0.9, Math.round(clampedT * 10) / 10)) : clampedT;
+          this.loopCutHoverT = displayT;
+          this.dragHudText = this.toolSettings.loopCutCuts > 1
+            ? `Loop Cut: ${this.toolSettings.loopCutCuts} Cuts (Mausrad: Anzahl)`
+            : `Loop Cut: ${(displayT * 100).toFixed(1)}%${shiftSnap ? ' [Snap]' : ' (Shift=10% Snap, Mausrad=Cuts)'}`;
           const prev = computeLoopCutPreview(
             mesh,
             hit.key,
-            this.toolSettings.loopCutOffset,
+            displayT,
             this.toolSettings.loopCutCuts,
             this.toolSettings.loopCutSymmetric
           );
@@ -1105,11 +1388,12 @@ export class ViewportController {
             for (const [a, b] of prev.segments) arr.push(...a, ...b);
             this.loopCutSegments = new Float32Array(arr);
           }
+        } else {
+          this.dragHudText = null;
         }
       } else if (this.mode === 'edge' && !this.hoverAxis) {
         const hit = this.pickNearestEdge(pane, node, mesh, x, y, 14);
         if (hit) {
-          this.hoverEdgeKey = hit.key;
           const keys =
             this.tool === 'loop_select' ? mesh.getEdgeLoop(hit.key) :
             this.tool === 'ring_select' ? mesh.getEdgeRing(hit.key) : [hit.key];
@@ -1123,14 +1407,12 @@ export class ViewportController {
         }
       } else if (this.mode === 'point' && !this.hoverAxis) {
         const vid = this.pickNearestVertex(pane, node, mesh, x, y, 14);
-        this.hoverVertId = vid;
         if (vid !== null) {
           const v = mesh.getVertex(vid);
           if (v) this.hoverPointPosition = v3Copy(v.pos);
         }
       } else if (this.mode === 'polygon' && !this.hoverAxis) {
         const hit = this.raycastMeshFace(pane, node, mesh, x, y);
-        this.hoverFaceId = hit ? hit.faceId : null;
         if (hit) {
           const f = mesh.getFace(hit.faceId);
           if (f && f.verts.length >= 3) {

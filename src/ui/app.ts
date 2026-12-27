@@ -40,8 +40,18 @@ import {
   importSTL,
   triggerDownload,
 } from '../core/io';
-import { ShadingMode, ViewLayout, ViewportRenderer } from '../viewport/renderer';
+import { CameraState, ShadingMode, ViewLayout, ViewportRenderer } from '../viewport/renderer';
 import { ActiveTool, ViewportController } from '../viewport/controller';
+import { Vec3 } from '../core/math';
+import {
+  CoordPosSpace,
+  CoordSizeMode,
+  UNIT_TO_CM,
+  applyCoordinateManager,
+  centerAxisToObject,
+  evalC4DFormula,
+  readCoordinateManager,
+} from '../core/coords';
 import { ICONS } from './icons';
 
 type AttrTab = 'object' | 'tool' | 'material' | 'tags';
@@ -50,6 +60,14 @@ type HotkeyPrefix = 'M' | 'U' | 'K' | 'N' | null;
 interface HotkeyOption {
   key: string;
   label: string;
+  action: () => void;
+}
+
+interface CommanderEntry {
+  name: string;
+  category: string;
+  shortcut?: string;
+  keywords?: string;
   action: () => void;
 }
 
@@ -62,9 +80,19 @@ export class C4DApp {
   attrTab: AttrTab = 'object';
   hotkeyPrefix: HotkeyPrefix = null;
   showShortcutsModal = false;
+  showCommander = false;
+  commanderQuery = '';
+  commanderIdx = 0;
+  ctxMenu: { x: number; y: number } | null = null;
   openMenu: string | null = null;
   toastText: string | null = null;
   private toastTimer: number | null = null;
+
+  // Authentic Cinema 4D Coordinate Manager state
+  coordPosSpace: CoordPosSpace = 'object_rel';
+  coordSizeMode: CoordSizeMode = 'size';
+  coordDirty = false;
+  private coordDraft: { pos: Vec3; size: Vec3; rot: Vec3 } | null = null;
 
   private canvas!: HTMLCanvasElement;
   private vpWrap!: HTMLElement;
@@ -89,8 +117,16 @@ export class C4DApp {
     this.buildShell();
     this.renderer = new ViewportRenderer(this.canvas);
     this.ctrl = new ViewportController(this.renderer, this.scene, () => this.scheduleRender());
+    this.ctrl.onContextMenu = (x, y) => {
+      this.ctxMenu = { x, y };
+      this.hotkeyPrefix = null;
+      this.renderViewportOverlays();
+    };
+    this.ctrl.onToast = msg => this.toast(msg);
 
     this.scene.onChange(() => {
+      this.coordDirty = false;
+      this.coordDraft = null;
       this.refreshUI();
       this.scheduleRender();
     });
@@ -134,7 +170,7 @@ export class C4DApp {
           <div id="c4d-vp-overlay"></div>
         </main>
         <section class="c4d-bottom">
-          <div class="c4d-coord-bar" id="c4d-coord-bar"></div>
+          <div class="c4d-coord-manager" id="c4d-coord-bar"></div>
           <div class="c4d-mat-manager">
             <div class="panel-header">
               <span>Material Manager</span>
@@ -217,7 +253,15 @@ export class C4DApp {
       }
     });
 
-    // Close open menus on click outside
+    // Close open menus & RMB context menu on click outside
+    window.addEventListener('pointerdown', e => {
+      const t = e.target as HTMLElement;
+      if (e.button === 2 && t === this.canvas) return;
+      if (this.ctxMenu && !t.closest('.c4d-ctx-menu')) {
+        this.ctxMenu = null;
+        this.renderViewportOverlays();
+      }
+    });
     window.addEventListener('click', e => {
       if (!(e.target as HTMLElement).closest('.menu-item')) {
         if (this.openMenu) { this.openMenu = null; this.renderMenubar(); }
@@ -354,6 +398,9 @@ export class C4DApp {
       active.polyMesh.convertSelection(prev, mode);
     }
     this.ctrl.mode = mode;
+    this.ctrl.clearLiveLastOp();
+    this.coordDirty = false;
+    this.coordDraft = null;
     if (mode === 'model' && (this.ctrl.tool === 'extrude' || this.ctrl.tool === 'inset' || this.ctrl.tool === 'bevel' || this.ctrl.tool === 'loop_cut')) {
       this.ctrl.tool = 'move';
     }
@@ -365,7 +412,13 @@ export class C4DApp {
     if ((tool === 'extrude' || tool === 'inset' || tool === 'bevel' || tool === 'loop_cut' || tool === 'plane_cut') && this.ctrl.mode === 'model') {
       this.setMode(tool === 'bevel' || tool === 'loop_cut' ? 'edge' : 'polygon');
     }
+    if (this.ctrl.tool !== tool) {
+      this.ctrl.clearLiveLastOp();
+    }
     this.ctrl.tool = tool;
+    if (tool !== 'live_select' && tool !== 'rect_select' && tool !== 'loop_select' && tool !== 'ring_select') {
+      this.ctrl.lastNonSelectTool = tool;
+    }
     if (tool === 'extrude' || tool === 'inset' || tool === 'bevel' || tool === 'loop_cut' || tool === 'plane_cut' || tool === 'live_select') {
       this.attrTab = 'tool';
     }
@@ -462,15 +515,51 @@ export class C4DApp {
     this.scheduleRender();
   }
 
+  openCommander(): void {
+    this.showCommander = true;
+    this.commanderQuery = '';
+    this.commanderIdx = 0;
+    this.ctxMenu = null;
+    this.hotkeyPrefix = null;
+    this.renderViewportOverlays();
+    requestAnimationFrame(() => {
+      const inp = document.getElementById('c4d-commander-input') as HTMLInputElement | null;
+      inp?.focus();
+    });
+  }
+
   private bindGlobalKeys(): void {
     window.addEventListener('keydown', e => {
+      // Shift + C opens Cinema 4D Commander from anywhere (unless typing in an input)
       const target = e.target as HTMLElement;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
-        if (e.key === 'Escape') target.blur();
+      const inInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
+      if (inInput) {
+        if (e.key === 'Escape') {
+          if (this.showCommander) {
+            this.showCommander = false;
+            this.renderViewportOverlays();
+          } else {
+            target.blur();
+          }
+        }
         return;
       }
 
       const key = e.key.toUpperCase();
+
+      // Cinema 4D Commander (Shift + C)!
+      if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && key === 'C') {
+        e.preventDefault();
+        this.openCommander();
+        return;
+      }
+
+      // Cinema 4D Group Objects (Alt + G)!
+      if (e.altKey && !e.ctrlKey && !e.metaKey && key === 'G') {
+        e.preventDefault();
+        if (this.scene.groupSelectedNodes()) this.toast('Objekte unter Null gruppiert (Alt+G)');
+        return;
+      }
 
       // Cinema 4D Camera Nav keys (hold 1=Pan, 2=Zoom, 3=Orbit!)
       if (!e.ctrlKey && !e.metaKey && (e.key === '1' || e.key === '2' || e.key === '3')) {
@@ -486,7 +575,7 @@ export class C4DApp {
         return;
       }
 
-      // Close modal, cancel hotkey popup, or cancel Spline Pen
+      // Close modal/commander/context menu, cancel hotkey popup, commit live op, or cancel Spline Pen
       if (e.key === 'Escape') {
         if (this.ctrl.tool === 'spline_pen' && this.ctrl.splinePenPoints.length > 0) {
           this.ctrl.splinePenPoints = [];
@@ -496,8 +585,16 @@ export class C4DApp {
           this.scheduleRender();
           return;
         }
+        if (this.ctrl.liveLastOp) {
+          this.ctrl.clearLiveLastOp();
+          this.toast('Live-Operation bestätigt');
+          this.refreshUI();
+          return;
+        }
         this.hotkeyPrefix = null;
         this.showShortcutsModal = false;
+        this.showCommander = false;
+        this.ctxMenu = null;
         this.renderViewportOverlays();
         return;
       }
@@ -505,11 +602,13 @@ export class C4DApp {
       // Undo / Redo
       if ((e.ctrlKey || e.metaKey) && key === 'Z' && !e.shiftKey) {
         e.preventDefault();
+        this.ctrl.clearLiveLastOp();
         if (this.scene.undo()) this.toast('Rückgängig (Undo)');
         return;
       }
       if ((e.ctrlKey || e.metaKey) && (key === 'Y' || (key === 'Z' && e.shiftKey))) {
         e.preventDefault();
+        this.ctrl.clearLiveLastOp();
         if (this.scene.redo()) this.toast('Wiederherstellen (Redo)');
         return;
       }
@@ -633,7 +732,8 @@ export class C4DApp {
         }
         case ' ': {
           e.preventDefault();
-          this.setTool(this.ctrl.tool === 'live_select' ? 'move' : 'live_select');
+          // Authentic Cinema 4D Spacebar: toggle between Live Selection and last active modeling/transform tool!
+          this.setTool(this.ctrl.tool === 'live_select' ? this.ctrl.lastNonSelectTool : 'live_select');
           break;
         }
       }
@@ -688,7 +788,11 @@ export class C4DApp {
           { label: 'Undo', shortcut: 'Ctrl+Z', action: () => this.scene.undo() },
           { label: 'Redo', shortcut: 'Ctrl+Y', action: () => this.scene.redo() },
           null,
+          { label: 'Commander (Schnellsuche)', shortcut: 'Shift+C', action: () => this.openCommander() },
           { label: 'Duplizieren', shortcut: 'Ctrl+D', action: () => this.scene.duplicateSelectedNode() },
+          { label: 'Group Objects (Null)', shortcut: 'Alt+G', action: () => { if (this.scene.groupSelectedNodes()) this.toast('Objekte gruppiert (Alt+G)'); } },
+          { label: 'Reset Transform (PSR)', action: () => { if (this.scene.resetTransform()) this.toast('Transform zurückgesetzt (PSR = 0)'); } },
+          { label: 'Axis Center to Object', action: () => { if (centerAxisToObject(this.scene)) this.toast('Objekt-Achse zentriert'); else this.toast('Polygon-Objekt auswählen'); } },
           { label: 'Löschen', shortcut: 'Del', action: () => this.ctrl.mode === 'model' ? this.scene.deleteSelectedNodes() : this.withActivePoly(m => deleteSelectedComponents(m, this.ctrl.mode)) },
           null,
           { label: 'Frame Selected', shortcut: 'O', action: () => this.ctrl.frameCamera(true) },
@@ -745,6 +849,7 @@ export class C4DApp {
       {
         id: 'mesh', label: 'Mesh', items: [
           { label: 'Make Editable', shortcut: 'C', action: () => this.scene.makeEditable() },
+          { label: 'Axis Center to Object', action: () => { if (centerAxisToObject(this.scene)) this.toast('Objekt-Achse zentriert'); else this.toast('Polygon-Objekt auswählen'); } },
           null,
           { label: 'Extrude', shortcut: 'D / M~T', action: () => this.setTool('extrude') },
           { label: 'Extrude Inner (Inset)', shortcut: 'I / M~W', action: () => this.setTool('inset') },
@@ -830,10 +935,11 @@ export class C4DApp {
     const right = document.createElement('div');
     right.className = 'menubar-right';
     right.innerHTML = `
-      <span class="menubar-pill">1/2/3 + LMB oder Alt + Maus: Kamera</span>
+      <button class="mini-btn" id="btn-c4d-commander" title="Cinema 4D Commander — Alle Befehle &amp; Objekte suchen (Shift+C)">⌕ Commander (Shift+C)</button>
       <button class="mini-btn" id="btn-c4d-help">C4D Shortcuts (?)</button>
     `;
     this.menubarEl.appendChild(right);
+    document.getElementById('btn-c4d-commander')!.onclick = () => this.openCommander();
     document.getElementById('btn-c4d-help')!.onclick = () => {
       this.showShortcutsModal = !this.showShortcutsModal;
       this.renderViewportOverlays();
@@ -1182,59 +1288,206 @@ export class C4DApp {
     }
   }
 
-  private renderCoordBar(): void {
-    const fields = [
-      { id: 'c-px', lbl: 'P.X', cls: 'x' }, { id: 'c-py', lbl: 'P.Y', cls: 'y' }, { id: 'c-pz', lbl: 'P.Z', cls: 'z' },
-      { id: 'c-sx', lbl: 'S.X', cls: 'x' }, { id: 'c-sy', lbl: 'S.Y', cls: 'y' }, { id: 'c-sz', lbl: 'S.Z', cls: 'z' },
-      { id: 'c-rh', lbl: 'R.H', cls: 'y' }, { id: 'c-rp', lbl: 'R.P', cls: 'x' }, { id: 'c-rb', lbl: 'R.B', cls: 'z' },
-    ];
-    this.coordBarEl.innerHTML = fields.map(f => `
-      <div class="coord-group">
-        <span class="coord-lbl ${f.cls}">${f.lbl}</span>
-        <input type="number" step="0.1" class="coord-input" id="${f.id}" />
-      </div>
-    `).join('');
+  private commitCoordManager(skipUndo = false): void {
+    const read = readCoordinateManager(this.scene, this.ctrl.mode, this.coordPosSpace, this.coordSizeMode);
+    if (!read.enabled) return;
 
-    const bind = (id: string, apply: (node: SceneNode, v: number) => void) => {
-      const inp = document.getElementById(id) as HTMLInputElement;
-      inp.onchange = () => {
-        const node = this.scene.getActiveNode();
-        const v = parseFloat(inp.value);
-        if (!node || isNaN(v)) return;
-        this.scene.pushUndo();
-        apply(node, v);
-        this.scene.notify();
-      };
+    const parseField = (id: string, fallback: number): number => {
+      const el = document.getElementById(id) as HTMLInputElement | null;
+      if (!el) return fallback;
+      const val = evalC4DFormula(el.value, fallback);
+      return val !== null ? val : fallback;
     };
-    bind('c-px', (n, v) => n.pos[0] = v);
-    bind('c-py', (n, v) => n.pos[1] = v);
-    bind('c-pz', (n, v) => n.pos[2] = v);
-    bind('c-sx', (n, v) => n.scale[0] = Math.max(0.01, v));
-    bind('c-sy', (n, v) => n.scale[1] = Math.max(0.01, v));
-    bind('c-sz', (n, v) => n.scale[2] = Math.max(0.01, v));
-    bind('c-rh', (n, v) => n.rot[0] = v);
-    bind('c-rp', (n, v) => n.rot[1] = v);
-    bind('c-rb', (n, v) => n.rot[2] = v);
+
+    const newPos: Vec3 = [
+      parseField('c-px', read.pos[0]),
+      parseField('c-py', read.pos[1]),
+      parseField('c-pz', read.pos[2]),
+    ];
+    const newSize: Vec3 = [
+      parseField('c-sx', read.size[0]),
+      parseField('c-sy', read.size[1]),
+      parseField('c-sz', read.size[2]),
+    ];
+    const newRot: Vec3 = [
+      parseField('c-rh', read.rot[0]),
+      parseField('c-rp', read.rot[1]),
+      parseField('c-rb', read.rot[2]),
+    ];
+
+    this.coordDirty = false;
+    this.coordDraft = null;
+    if (applyCoordinateManager(this.scene, this.ctrl.mode, this.coordPosSpace, this.coordSizeMode, newPos, newSize, newRot, skipUndo)) {
+      this.scheduleRender();
+    }
+  }
+
+  private renderCoordBar(): void {
+    const modeLbl =
+      this.ctrl.mode === 'model' ? 'Object' :
+      this.ctrl.mode === 'point' ? 'Points' :
+      this.ctrl.mode === 'edge' ? 'Edges' : 'Polygons';
+    const isComp = this.ctrl.mode !== 'model';
+    const sizeUnit = this.coordSizeMode === 'scale' ? '×' : 'cm';
+
+    const row = (id: string, lbl: string, cls: string, unit: string, step: number) => `
+      <div class="coord-row">
+        <span class="coord-scrub-lbl ${cls}" data-scrub="${id}" data-step="${step}" title="Vertikal ziehen zum Scrubben (Shift = 10×, Alt = 0.1×)">${lbl}</span>
+        <div class="coord-input-wrap">
+          <input type="text" class="coord-input" id="${id}" autocomplete="off" spellcheck="false" title="Zahl oder C4D-Formel eingeben (z.B. 200/2, +25, *2, 0) + Enter / Apply" />
+          <span class="coord-unit">${unit}</span>
+        </div>
+      </div>
+    `;
+
+    this.coordBarEl.innerHTML = `
+      <div class="panel-header">
+        <div style="display:flex;align-items:center;gap:6px">
+          <span>Coordinates</span>
+          <span class="coord-mode-pill ${isComp ? 'comp' : ''}" id="coord-mode-pill">${modeLbl}</span>
+        </div>
+        <div class="panel-actions">
+          <button class="mini-btn" id="btn-coord-axis-center" title="Axis Center to Object (Objekt-Pivot in Geometrie-Mitte setzen)">Axis Center</button>
+          <button class="mini-btn" id="btn-coord-reset-psr" title="Reset Transform (Position/Rotation = 0, Scale = 1)">PSR 0</button>
+        </div>
+      </div>
+      <div class="coord-grid">
+        <div class="coord-col">
+          <div class="coord-col-head">
+            <select class="coord-col-select" id="coord-pos-space" title="Koordinatenraum (Position)">
+              <option value="object_rel" ${this.coordPosSpace === 'object_rel' ? 'selected' : ''}>Position (Obj Rel)</option>
+              <option value="object_abs" ${this.coordPosSpace === 'object_abs' ? 'selected' : ''}>Position (Obj Abs)</option>
+              <option value="world" ${this.coordPosSpace === 'world' ? 'selected' : ''}>Position (World)</option>
+            </select>
+          </div>
+          ${row('c-px', 'X', 'x', 'cm', 1)}
+          ${row('c-py', 'Y', 'y', 'cm', 1)}
+          ${row('c-pz', 'Z', 'z', 'cm', 1)}
+        </div>
+        <div class="coord-col">
+          <div class="coord-col-head">
+            <select class="coord-col-select" id="coord-size-mode" title="Größe / Größe+ (inkl. Kinder) / Skalierung — Size=0 flacht Selektion ab!">
+              <option value="size" ${this.coordSizeMode === 'size' ? 'selected' : ''}>Size</option>
+              <option value="size_plus" ${this.coordSizeMode === 'size_plus' ? 'selected' : ''}>Size +</option>
+              <option value="scale" ${this.coordSizeMode === 'scale' ? 'selected' : ''}>Scale</option>
+            </select>
+          </div>
+          ${row('c-sx', 'X', 'x', sizeUnit, this.coordSizeMode === 'scale' ? 0.02 : 1)}
+          ${row('c-sy', 'Y', 'y', sizeUnit, this.coordSizeMode === 'scale' ? 0.02 : 1)}
+          ${row('c-sz', 'Z', 'z', sizeUnit, this.coordSizeMode === 'scale' ? 0.02 : 1)}
+        </div>
+        <div class="coord-col">
+          <div class="coord-col-head">Rotation (HPB)</div>
+          ${row('c-rh', 'H', 'y', '°', 1)}
+          ${row('c-rp', 'P', 'x', '°', 1)}
+          ${row('c-rb', 'B', 'z', '°', 1)}
+        </div>
+        <div class="coord-apply-col">
+          <button class="coord-apply-btn ${this.coordDirty ? 'dirty' : ''}" id="btn-coord-apply" title="Werte anwenden (Enter)">Apply</button>
+        </div>
+      </div>
+    `;
+
+    (document.getElementById('coord-pos-space') as HTMLSelectElement).onchange = e => {
+      this.coordPosSpace = (e.target as HTMLSelectElement).value as CoordPosSpace;
+      this.coordDirty = false;
+      this.coordDraft = null;
+      this.updateCoordInputs();
+    };
+    (document.getElementById('coord-size-mode') as HTMLSelectElement).onchange = e => {
+      this.coordSizeMode = (e.target as HTMLSelectElement).value as CoordSizeMode;
+      this.coordDirty = false;
+      this.coordDraft = null;
+      this.renderCoordBar();
+    };
+    document.getElementById('btn-coord-apply')!.onclick = () => this.commitCoordManager();
+    document.getElementById('btn-coord-reset-psr')!.onclick = () => {
+      if (this.scene.resetTransform()) this.toast('Transform zurückgesetzt (PSR = 0)');
+    };
+    document.getElementById('btn-coord-axis-center')!.onclick = () => {
+      if (centerAxisToObject(this.scene)) this.toast('Objekt-Achse zentriert');
+      else this.toast('Bitte zuerst ein Polygon-Objekt auswählen (C)');
+    };
+
+    const ids = ['c-px', 'c-py', 'c-pz', 'c-sx', 'c-sy', 'c-sz', 'c-rh', 'c-rp', 'c-rb'];
+    for (const id of ids) {
+      const inp = document.getElementById(id) as HTMLInputElement;
+      inp.onfocus = () => inp.select();
+      inp.oninput = () => {
+        this.coordDirty = true;
+        inp.classList.add('dirty');
+        document.getElementById('btn-coord-apply')?.classList.add('dirty');
+      };
+      inp.onkeydown = e => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          this.commitCoordManager();
+          inp.blur();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          this.coordDirty = false;
+          this.coordDraft = null;
+          inp.blur();
+          this.updateCoordInputs();
+        }
+      };
+    }
+
+    // Cinema 4D vertical drag-scrubbing on X/Y/Z/H/P/B labels!
+    this.coordBarEl.querySelectorAll('.coord-scrub-lbl').forEach(lbl => {
+      (lbl as HTMLElement).onpointerdown = e => {
+        const targetId = (lbl as HTMLElement).dataset.scrub!;
+        const baseStep = parseFloat((lbl as HTMLElement).dataset.step || '1');
+        const inp = document.getElementById(targetId) as HTMLInputElement | null;
+        if (!inp || inp.disabled) return;
+        e.preventDefault();
+        const startY = e.clientY;
+        const startVal = parseFloat(inp.value) || 0;
+        let pushedUndo = false;
+        const onMove = (ev: PointerEvent) => {
+          const dy = startY - ev.clientY;
+          if (!pushedUndo && Math.abs(dy) > 1) {
+            this.scene.pushUndo();
+            pushedUndo = true;
+          }
+          const mult = ev.shiftKey ? 10 : ev.altKey ? 0.1 : 1;
+          const next = startVal + dy * baseStep * 0.5 * mult;
+          inp.value = next.toFixed(2);
+          this.commitCoordManager(true);
+        };
+        const onUp = () => {
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+        };
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+      };
+    });
+
     this.updateCoordInputs();
   }
 
   private updateCoordInputs(): void {
-    const node = this.scene.getActiveNode();
+    if (this.coordDirty) return; // Don't overwrite user's pending edits before Apply!
+    const data = readCoordinateManager(this.scene, this.ctrl.mode, this.coordPosSpace, this.coordSizeMode);
     const set = (id: string, val: number | null) => {
       const el = document.getElementById(id) as HTMLInputElement | null;
       if (!el || document.activeElement === el) return;
       el.value = val !== null ? val.toFixed(2) : '';
       el.disabled = val === null;
+      el.classList.remove('dirty');
     };
-    set('c-px', node ? node.pos[0] : null);
-    set('c-py', node ? node.pos[1] : null);
-    set('c-pz', node ? node.pos[2] : null);
-    set('c-sx', node ? node.scale[0] : null);
-    set('c-sy', node ? node.scale[1] : null);
-    set('c-sz', node ? node.scale[2] : null);
-    set('c-rh', node ? node.rot[0] : null);
-    set('c-rp', node ? node.rot[1] : null);
-    set('c-rb', node ? node.rot[2] : null);
+    const en = data.enabled;
+    set('c-px', en ? data.pos[0] : null);
+    set('c-py', en ? data.pos[1] : null);
+    set('c-pz', en ? data.pos[2] : null);
+    set('c-sx', en ? data.size[0] : null);
+    set('c-sy', en ? data.size[1] : null);
+    set('c-sz', en ? data.size[2] : null);
+    set('c-rh', en ? data.rot[0] : null);
+    set('c-rp', en ? data.rot[1] : null);
+    set('c-rb', en ? data.rot[2] : null);
+    document.getElementById('btn-coord-apply')?.classList.remove('dirty');
   }
 
   // ---- Attribute Manager (Object / Tool / Material / Tags+UV) ----
@@ -1602,6 +1855,7 @@ export class C4DApp {
   private renderAttrTool(): void {
     const ts = this.ctrl.toolSettings;
     const t = this.ctrl.tool;
+    const live = this.ctrl.liveLastOp;
 
     const hdr = this.addSection(`Aktives Tool: ${t.replace('_', ' ').toUpperCase()}`);
     if (t === 'spline_pen') {
@@ -1619,45 +1873,116 @@ export class C4DApp {
       r.append(bOpen, bClose);
       hdr.appendChild(r);
     } else if (t === 'extrude') {
-      hdr.innerHTML += `<div style="font-size:11px;color:#93c5fd">Tipp: Im Viewport horizontal ziehen für Live-Extrude — oder Wert unten anwenden.</div>`;
-      this.addNumberRow(hdr, 'Offset', ts.extrudeOffset, -3, 3, 0.02, v => ts.extrudeOffset = v);
-      this.addCheckRow(hdr, 'Preserve Groups', ts.extrudePreserveGroups, v => ts.extrudePreserveGroups = v);
+      const isLive = live?.kind === 'extrude';
+      hdr.innerHTML += `<div style="font-size:11px;color:#93c5fd">${isLive ? '● LIVE-Extrude aktiv — Regler passen sofort an (Esc = Fixieren).' : 'Tipp: Im Viewport horizontal ziehen für Live-Extrude — oder Wert unten anwenden.'}</div>`;
+      this.addNumberRow(hdr, 'Offset (cm)', Number((ts.extrudeOffset * UNIT_TO_CM).toFixed(1)), -300, 300, 1, v => {
+        ts.extrudeOffset = v / UNIT_TO_CM;
+        if (this.ctrl.liveLastOp?.kind === 'extrude') this.ctrl.reapplyLiveLastOp();
+      });
+      this.addCheckRow(hdr, 'Preserve Groups', ts.extrudePreserveGroups, v => {
+        ts.extrudePreserveGroups = v;
+        if (this.ctrl.liveLastOp?.kind === 'extrude') this.ctrl.reapplyLiveLastOp();
+      });
+      const r = document.createElement('div');
+      r.className = 'attr-btn-row';
       const b = document.createElement('button');
       b.className = 'action-btn primary';
-      b.textContent = 'Extrude anwenden (Apply)';
-      b.onclick = () => this.withActivePoly(m => extrudeSelection(m, this.ctrl.mode, ts.extrudeOffset, ts.extrudePreserveGroups) ? 'Extrude angewendet' : (this.toast('Bitte Polygone oder Kanten selektieren'), false));
-      hdr.appendChild(b);
+      b.textContent = isLive ? 'New Transform' : 'Apply';
+      b.onclick = () => {
+        if (isLive) {
+          this.ctrl.clearLiveLastOp();
+          this.toast('Extrude bestätigt — bereit für nächsten Schritt');
+          this.refreshUI();
+        } else {
+          this.withActivePoly(m => extrudeSelection(m, this.ctrl.mode, ts.extrudeOffset, ts.extrudePreserveGroups) ? 'Extrude angewendet' : (this.toast('Bitte Polygone oder Kanten selektieren'), false));
+        }
+      };
+      r.appendChild(b);
+      hdr.appendChild(r);
     } else if (t === 'inset') {
-      hdr.innerHTML += `<div style="font-size:11px;color:#93c5fd">Tipp: Im Viewport ziehen für Live-Inset (Extrude Inner).</div>`;
-      this.addNumberRow(hdr, 'Inset Offset', ts.insetOffset, 0.01, 1.5, 0.01, v => ts.insetOffset = v);
-      this.addCheckRow(hdr, 'Preserve Groups', ts.insetPreserveGroups, v => ts.insetPreserveGroups = v);
+      const isLive = live?.kind === 'inset';
+      hdr.innerHTML += `<div style="font-size:11px;color:#93c5fd">${isLive ? '● LIVE-Inset aktiv — Regler passen sofort an (Esc = Fixieren).' : 'Tipp: Im Viewport ziehen für Live-Inset (Extrude Inner).'}</div>`;
+      this.addNumberRow(hdr, 'Inset (cm)', Number((ts.insetOffset * UNIT_TO_CM).toFixed(1)), 1, 150, 1, v => {
+        ts.insetOffset = v / UNIT_TO_CM;
+        if (this.ctrl.liveLastOp?.kind === 'inset') this.ctrl.reapplyLiveLastOp();
+      });
+      this.addCheckRow(hdr, 'Preserve Groups', ts.insetPreserveGroups, v => {
+        ts.insetPreserveGroups = v;
+        if (this.ctrl.liveLastOp?.kind === 'inset') this.ctrl.reapplyLiveLastOp();
+      });
       const b = document.createElement('button');
       b.className = 'action-btn primary';
-      b.textContent = 'Inset anwenden (Apply)';
-      b.onclick = () => this.withActivePoly(m => insetFaces(m, ts.insetOffset, ts.insetPreserveGroups) ? 'Inset angewendet' : (this.toast('Bitte Polygone selektieren'), false));
+      b.textContent = isLive ? 'New Transform' : 'Inset anwenden (Apply)';
+      b.onclick = () => {
+        if (isLive) {
+          this.ctrl.clearLiveLastOp();
+          this.toast('Inset bestätigt');
+          this.refreshUI();
+        } else {
+          this.withActivePoly(m => insetFaces(m, ts.insetOffset, ts.insetPreserveGroups) ? 'Inset angewendet' : (this.toast('Bitte Polygone selektieren'), false));
+        }
+      };
       hdr.appendChild(b);
     } else if (t === 'bevel') {
-      hdr.innerHTML += `<div style="font-size:11px;color:#93c5fd">Tipp: Im Viewport ziehen für Live-Bevel! Subdiv > 0 erzeugt abgerundete Kanten.</div>`;
-      this.addNumberRow(hdr, 'Offset', ts.bevelOffset, 0.01, 1.0, 0.01, v => ts.bevelOffset = v);
-      this.addNumberRow(hdr, 'Subdivision', ts.bevelSubdiv, 0, 6, 1, v => ts.bevelSubdiv = Math.round(v));
-      this.addNumberRow(hdr, 'Depth / Shape', ts.bevelDepth, -1, 1.5, 0.05, v => ts.bevelDepth = v);
+      const isLive = live?.kind === 'bevel';
+      hdr.innerHTML += `<div style="font-size:11px;color:#93c5fd">${isLive ? '● LIVE-Bevel aktiv — Offset, Subdivision &amp; Shape live änderbar!' : 'Tipp: Im Viewport ziehen für Live-Bevel! Subdiv > 0 rundet Kanten ab.'}</div>`;
+      this.addNumberRow(hdr, 'Offset (cm)', Number((ts.bevelOffset * UNIT_TO_CM).toFixed(1)), 1, 100, 1, v => {
+        ts.bevelOffset = v / UNIT_TO_CM;
+        if (this.ctrl.liveLastOp?.kind === 'bevel') this.ctrl.reapplyLiveLastOp();
+      });
+      this.addNumberRow(hdr, 'Subdivision', ts.bevelSubdiv, 0, 6, 1, v => {
+        ts.bevelSubdiv = Math.round(v);
+        if (this.ctrl.liveLastOp?.kind === 'bevel') this.ctrl.reapplyLiveLastOp();
+      });
+      this.addNumberRow(hdr, 'Depth / Shape', ts.bevelDepth, -1, 1.5, 0.05, v => {
+        ts.bevelDepth = v;
+        if (this.ctrl.liveLastOp?.kind === 'bevel') this.ctrl.reapplyLiveLastOp();
+      });
       const b = document.createElement('button');
       b.className = 'action-btn primary';
-      b.textContent = 'Bevel anwenden (Apply)';
-      b.onclick = () => this.withActivePoly(m => bevelSelection(m, this.ctrl.mode, ts.bevelOffset, ts.bevelSubdiv, ts.bevelDepth) ? 'Bevel angewendet' : (this.toast('Bitte Kanten, Punkte oder Polygone selektieren'), false));
+      b.textContent = isLive ? 'New Transform' : 'Bevel anwenden (Apply)';
+      b.onclick = () => {
+        if (isLive) {
+          this.ctrl.clearLiveLastOp();
+          this.toast('Bevel bestätigt');
+          this.refreshUI();
+        } else {
+          this.withActivePoly(m => bevelSelection(m, this.ctrl.mode, ts.bevelOffset, ts.bevelSubdiv, ts.bevelDepth) ? 'Bevel angewendet' : (this.toast('Bitte Kanten, Punkte oder Polygone selektieren'), false));
+        }
+      };
       hdr.appendChild(b);
     } else if (t === 'loop_cut') {
-      hdr.innerHTML += `<div style="font-size:11px;color:#22d3ee">Fahre im Viewport über eine Kante für die Schnitt-Vorschau und klicke zum Schneiden!</div>`;
-      this.addNumberRow(hdr, 'Offset (0..1)', ts.loopCutOffset, 0.05, 0.95, 0.05, v => { ts.loopCutOffset = v; this.scheduleRender(); });
-      this.addNumberRow(hdr, 'Anzahl Cuts', ts.loopCutCuts, 1, 8, 1, v => { ts.loopCutCuts = Math.round(v); this.scheduleRender(); });
-      this.addCheckRow(hdr, 'Symmetrisch', ts.loopCutSymmetric, v => { ts.loopCutSymmetric = v; this.scheduleRender(); });
+      const isLive = live?.kind === 'loop_cut';
+      hdr.innerHTML += `<div style="font-size:11px;color:#22d3ee">${isLive ? '● LIVE-Loop Cut aktiv — Offset &amp; Cuts direkt verschiebbar! (Esc = Fixieren)' : 'Fahre über eine Kante (folgt Cursor, Shift = 10% Snap, Mausrad = Anzahl Cuts) und klicke!'}</div>`;
+      this.addNumberRow(hdr, 'Offset %', Math.round(ts.loopCutOffset * 100), 5, 95, 1, v => {
+        ts.loopCutOffset = v / 100;
+        if (this.ctrl.liveLastOp?.kind === 'loop_cut') this.ctrl.reapplyLiveLastOp();
+        else this.scheduleRender();
+      });
+      this.addNumberRow(hdr, 'Anzahl Cuts', ts.loopCutCuts, 1, 10, 1, v => {
+        ts.loopCutCuts = Math.round(v);
+        if (this.ctrl.liveLastOp?.kind === 'loop_cut') this.ctrl.reapplyLiveLastOp();
+        else this.scheduleRender();
+      });
+      this.addCheckRow(hdr, 'Symmetrisch', ts.loopCutSymmetric, v => {
+        ts.loopCutSymmetric = v;
+        if (this.ctrl.liveLastOp?.kind === 'loop_cut') this.ctrl.reapplyLiveLastOp();
+        else this.scheduleRender();
+      });
+      if (isLive) {
+        const doneB = document.createElement('button');
+        doneB.className = 'action-btn primary';
+        doneB.textContent = 'Cut fixieren (New Cut)';
+        doneB.onclick = () => { this.ctrl.clearLiveLastOp(); this.refreshUI(); };
+        hdr.appendChild(doneB);
+      }
     } else if (t === 'plane_cut') {
       this.addSelectRow(hdr, 'Schnittebene', String(ts.planeCutAxis), [
         { value: '0', label: 'X = Wert (YZ-Ebene)' },
         { value: '1', label: 'Y = Wert (XZ-Ebene)' },
         { value: '2', label: 'Z = Wert (XY-Ebene)' },
       ], v => ts.planeCutAxis = Number(v) as 0 | 1 | 2);
-      this.addNumberRow(hdr, 'Position', ts.planeCutCoord, -5, 5, 0.05, v => ts.planeCutCoord = v);
+      this.addNumberRow(hdr, 'Position (cm)', Number((ts.planeCutCoord * UNIT_TO_CM).toFixed(1)), -500, 500, 5, v => ts.planeCutCoord = v / UNIT_TO_CM);
       const b = document.createElement('button');
       b.className = 'action-btn primary';
       b.textContent = 'Plane Cut ausführen';
@@ -1667,14 +1992,14 @@ export class C4DApp {
       this.addNumberRow(hdr, 'Pinsel-Radius', ts.liveRadius, 4, 80, 1, v => ts.liveRadius = Math.round(v));
       this.addCheckRow(hdr, 'Only Visible', ts.onlyVisible, v => ts.onlyVisible = v);
     } else {
-      hdr.innerHTML += `<div style="font-size:11px;color:var(--c4d-text-dim)">Nutze das 3D-Gizmo im Viewport oder wechsle zu Extrude (D), Inset (I), Bevel (M~S) oder Loop Cut (K~L).</div>`;
+      hdr.innerHTML += `<div style="font-size:11px;color:var(--c4d-text-dim)">Im leeren Viewport ziehen transformiert direkt! Ctrl+Drag = Extrude / Duplizieren, Shift+Drag = Quantize-Snap.</div>`;
     }
 
     const extra = this.addSection('Hard-Surface Utilities');
     this.addCheckRow(extra, 'Quantize / Snap', ts.snapEnabled, v => { ts.snapEnabled = v; this.refreshUI(); });
-    this.addNumberRow(extra, 'Snap Step', ts.snapStep, 0.05, 2, 0.05, v => ts.snapStep = v);
+    this.addNumberRow(extra, 'Snap Step (cm)', Number((ts.snapStep * UNIT_TO_CM).toFixed(1)), 1, 200, 1, v => ts.snapStep = v / UNIT_TO_CM);
     this.addCheckRow(extra, 'Subdivide Smooth', ts.subdivSmooth, v => ts.subdivSmooth = v);
-    this.addNumberRow(extra, 'Solidify Dicke', ts.solidifyThickness, 0.02, 1.0, 0.02, v => ts.solidifyThickness = v);
+    this.addNumberRow(extra, 'Solidify (cm)', Number((ts.solidifyThickness * UNIT_TO_CM).toFixed(1)), 2, 100, 2, v => ts.solidifyThickness = v / UNIT_TO_CM);
   }
 
   private renderAttrMaterial(): void {
@@ -1851,30 +2176,247 @@ export class C4DApp {
     }
   }
 
-  // ---- Viewport HUD, Quad Labels, Corner Nav, Hotkey Popup & Shortcuts Modal ----
+  // ---- Cinema 4D Right-Click Modeling Context Menu & Shift+C Commander ----
+
+  private getContextMenuItems(): (null | { label: string; shortcut?: string; action: () => void })[] {
+    if (this.ctrl.mode !== 'model') {
+      return [
+        { label: 'Extrude', shortcut: 'D / M~T', action: () => this.setTool('extrude') },
+        { label: 'Extrude Inner (Inset)', shortcut: 'I / M~W', action: () => this.setTool('inset') },
+        { label: 'Bevel', shortcut: 'M~S', action: () => this.setTool('bevel') },
+        { label: 'Loop / Path Cut', shortcut: 'K~L', action: () => this.setTool('loop_cut') },
+        { label: 'Plane Cut', shortcut: 'K~J', action: () => this.setTool('plane_cut') },
+        null,
+        { label: 'Bridge', shortcut: 'B', action: () => this.withActivePoly(m => bridgeSelection(m, this.ctrl.mode) ? 'Bridge erstellt' : (this.toast('2 Kanten oder 2 Polygone selektieren'), false)) },
+        { label: 'Close Polygon Hole', shortcut: 'M~D', action: () => this.withActivePoly(m => { const c = closePolygonHoles(m); return c > 0 ? `${c} Loch/Löcher geschlossen` : (this.toast('Kein offenes Loch gefunden'), false); }) },
+        { label: 'Dissolve', shortcut: 'M~N', action: () => this.withActivePoly(m => dissolveSelection(m, this.ctrl.mode) ? 'Elemente aufgelöst' : false) },
+        { label: 'Weld', shortcut: 'M~Q', action: () => this.withActivePoly(m => weldSelectedVertices(m, this.ctrl.mode) ? 'Punkte verschweißt' : false) },
+        { label: 'Subdivide', shortcut: 'U~S', action: () => this.withActivePoly(m => { subdivideMesh(m, this.ctrl.toolSettings.subdivSmooth); return 'Mesh unterteilt'; }) },
+        { label: 'Optimize', shortcut: 'U~O', action: () => this.withActivePoly(m => { const n = optimizeMesh(m, 0.005); return `${n} Punkte optimiert`; }) },
+        { label: 'Flip / Reverse Normals', shortcut: 'U~R', action: () => this.withActivePoly(m => { flipNormals(m); return 'Normalen umgekehrt'; }) },
+        { label: 'Toggle Phong Break / Crease', action: () => this.withActivePoly(m => toggleCreaseSelectedEdges(m) ? 'Crease umgeschaltet' : false) },
+        null,
+        { label: 'Loop Selection', shortcut: 'U~L', action: () => this.setTool('loop_select') },
+        { label: 'Ring Selection', shortcut: 'U~B', action: () => this.setTool('ring_select') },
+        { label: 'Grow Selection', shortcut: 'U~Y', action: () => this.withActivePoly(m => { m.growSelection(this.ctrl.mode); return true; }) },
+        { label: 'Invert Selection', shortcut: 'U~I', action: () => this.withActivePoly(m => { m.invertSelection(this.ctrl.mode); return true; }) },
+      ];
+    }
+    return [
+      { label: 'Make Editable', shortcut: 'C', action: () => { if (this.scene.makeEditable()) this.toast('Konvertiert (Make Editable)'); } },
+      { label: 'Group Objects (Null)', shortcut: 'Alt+G', action: () => { if (this.scene.groupSelectedNodes()) this.toast('Gruppiert (Alt+G)'); } },
+      { label: 'Axis Center to Object', action: () => { if (centerAxisToObject(this.scene)) this.toast('Objekt-Achse zentriert'); else this.toast('Polygon-Objekt wählen'); } },
+      { label: 'Reset Transform (PSR = 0)', action: () => { if (this.scene.resetTransform()) this.toast('PSR zurückgesetzt'); } },
+      null,
+      { label: 'Subdivision Surface (SDS)', action: () => this.scene.addGenerator('sds', true) },
+      { label: 'Symmetry Generator', action: () => this.scene.addGenerator('symmetry', true) },
+      { label: 'Boole Generator (CSG)', action: () => this.scene.addGenerator('boole', true) },
+      null,
+      { label: 'Duplizieren', shortcut: 'Ctrl+D', action: () => this.scene.duplicateSelectedNode() },
+      { label: 'Frame Selected', shortcut: 'O', action: () => this.ctrl.frameCamera(true) },
+      { label: 'Commander öffnen', shortcut: 'Shift+C', action: () => this.openCommander() },
+      { label: 'Löschen', shortcut: 'Del', action: () => this.scene.deleteSelectedNodes() },
+    ];
+  }
+
+  private getCommanderEntries(): CommanderEntry[] {
+    return [
+      // Primitives
+      { name: 'Cube', category: 'Create', keywords: 'würfel box', action: () => this.scene.addPrimitive('cube') },
+      { name: 'Sphere', category: 'Create', keywords: 'kugel ball', action: () => this.scene.addPrimitive('sphere') },
+      { name: 'Cylinder', category: 'Create', keywords: 'zylinder rohr', action: () => this.scene.addPrimitive('cylinder') },
+      { name: 'Cone', category: 'Create', keywords: 'kegel', action: () => this.scene.addPrimitive('cone') },
+      { name: 'Torus', category: 'Create', keywords: 'ring donut', action: () => this.scene.addPrimitive('torus') },
+      { name: 'Tube', category: 'Create', keywords: 'röhre hohlzylinder', action: () => this.scene.addPrimitive('tube') },
+      { name: 'Capsule', category: 'Create', keywords: 'kapsel', action: () => this.scene.addPrimitive('capsule') },
+      { name: 'Plane', category: 'Create', keywords: 'ebene boden', action: () => this.scene.addPrimitive('plane') },
+      { name: 'Disc', category: 'Create', keywords: 'scheibe', action: () => this.scene.addPrimitive('disc') },
+      { name: 'Null Object', category: 'Create', keywords: 'gruppe empty', action: () => this.scene.addGenerator('null', false) },
+      // Splines & NURBS & Generators
+      { name: 'Spline Pen', category: 'Spline', keywords: 'zeichnen bezier pfad', action: () => { this.ctrl.splinePenPoints = []; this.setTool('spline_pen'); } },
+      { name: 'Spline: Circle', category: 'Spline', keywords: 'kreis', action: () => this.scene.addSpline('circle') },
+      { name: 'Spline: Rectangle', category: 'Spline', keywords: 'rechteck', action: () => this.scene.addSpline('rectangle') },
+      { name: 'Spline: Star', category: 'Spline', keywords: 'stern', action: () => this.scene.addSpline('star') },
+      { name: 'Spline: n-Side', category: 'Spline', keywords: 'polygon sechseck', action: () => this.scene.addSpline('nside') },
+      { name: 'Spline: Cogwheel', category: 'Spline', keywords: 'zahnrad gear', action: () => this.scene.addSpline('cogwheel') },
+      { name: 'Spline: Helix', category: 'Spline', keywords: 'spirale feder', action: () => this.scene.addSpline('helix') },
+      { name: 'Spline: Arc', category: 'Spline', keywords: 'bogen', action: () => this.scene.addSpline('arc') },
+      { name: 'Extrude NURBS', category: 'NURBS', keywords: 'spline extrudieren', action: () => this.scene.addGenerator('extrude_nurbs', true) },
+      { name: 'Lathe NURBS', category: 'NURBS', keywords: 'drehen rotation', action: () => this.scene.addGenerator('lathe_nurbs', true) },
+      { name: 'Sweep NURBS', category: 'NURBS', keywords: 'pfad profil schlauch', action: () => this.scene.addGenerator('sweep_nurbs', true) },
+      { name: 'Loft NURBS', category: 'NURBS', keywords: 'haut fläche', action: () => this.scene.addGenerator('loft_nurbs', true) },
+      { name: 'Subdivision Surface (SDS)', category: 'Generator', keywords: 'hypernurbs smooth', action: () => this.scene.addGenerator('sds', true) },
+      { name: 'Symmetry', category: 'Generator', keywords: 'spiegel mirror', action: () => this.scene.addGenerator('symmetry', true) },
+      { name: 'Boole (CSG)', category: 'Generator', keywords: 'subtract union intersect cutout', action: () => this.scene.addGenerator('boole', true) },
+      // Modeling Tools
+      { name: 'Make Editable', category: 'Mesh', shortcut: 'C', keywords: 'konvertieren polygon', action: () => { if (this.scene.makeEditable()) this.toast('Make Editable'); } },
+      { name: 'Extrude', category: 'Modeling', shortcut: 'D / M~T', action: () => this.setTool('extrude') },
+      { name: 'Extrude Inner / Inset', category: 'Modeling', shortcut: 'I / M~W', action: () => this.setTool('inset') },
+      { name: 'Bevel', category: 'Modeling', shortcut: 'M~S', keywords: 'fase abrunden chamfer', action: () => this.setTool('bevel') },
+      { name: 'Loop / Path Cut', category: 'Modeling', shortcut: 'K~L', keywords: 'messer knife schneiden', action: () => this.setTool('loop_cut') },
+      { name: 'Plane Cut', category: 'Modeling', shortcut: 'K~J', keywords: 'ebene schnitt', action: () => this.setTool('plane_cut') },
+      { name: 'Bridge', category: 'Modeling', shortcut: 'B', keywords: 'brücke verbinden', action: () => this.withActivePoly(m => bridgeSelection(m, this.ctrl.mode)) },
+      { name: 'Close Polygon Hole', category: 'Modeling', shortcut: 'M~D', keywords: 'loch schließen cap', action: () => this.withActivePoly(m => closePolygonHoles(m) > 0) },
+      { name: 'Dissolve', category: 'Modeling', shortcut: 'M~N', keywords: 'auflösen entfernen', action: () => this.withActivePoly(m => dissolveSelection(m, this.ctrl.mode)) },
+      { name: 'Weld', category: 'Modeling', shortcut: 'M~Q', keywords: 'verschweißen merge', action: () => this.withActivePoly(m => weldSelectedVertices(m, this.ctrl.mode)) },
+      { name: 'Subdivide', category: 'Modeling', shortcut: 'U~S', keywords: 'unterteilen', action: () => this.withActivePoly(m => subdivideMesh(m, this.ctrl.toolSettings.subdivSmooth)) },
+      { name: 'Solidify / Thicken', category: 'Modeling', keywords: 'dicke wandstärke', action: () => this.withActivePoly(m => solidifyMesh(m, this.ctrl.toolSettings.solidifyThickness)) },
+      { name: 'Optimize', category: 'Modeling', shortcut: 'U~O', keywords: 'bereinigen punkte', action: () => this.withActivePoly(m => { const n = optimizeMesh(m, 0.005); return `${n} Punkte optimiert`; }) },
+      { name: 'Flip / Reverse Normals', category: 'Modeling', shortcut: 'U~R', action: () => this.withActivePoly(m => flipNormals(m)) },
+      { name: 'Triangulate', category: 'Modeling', action: () => this.withActivePoly(m => triangulateMesh(m)) },
+      { name: 'Poke Faces', category: 'Modeling', action: () => this.withActivePoly(m => pokeFaces(m)) },
+      { name: 'Toggle Phong Break / Crease', category: 'Modeling', action: () => this.withActivePoly(m => toggleCreaseSelectedEdges(m)) },
+      // Transform, Axis & Selection
+      { name: 'Axis Center to Object', category: 'Axis', keywords: 'pivot mitte zentrieren', action: () => { if (centerAxisToObject(this.scene)) this.toast('Achse zentriert'); } },
+      { name: 'Reset Transform (PSR)', category: 'Transform', keywords: 'nullen zurücksetzen', action: () => { if (this.scene.resetTransform()) this.toast('PSR zurückgesetzt'); } },
+      { name: 'Group Objects', category: 'Object', shortcut: 'Alt+G', keywords: 'gruppieren null', action: () => { if (this.scene.groupSelectedNodes()) this.toast('Objekte gruppiert'); } },
+      { name: 'Loop Selection', category: 'Select', shortcut: 'U~L', action: () => { if (this.ctrl.mode === 'model') this.setMode('edge'); this.setTool('loop_select'); } },
+      { name: 'Ring Selection', category: 'Select', shortcut: 'U~B', action: () => { if (this.ctrl.mode === 'model') this.setMode('edge'); this.setTool('ring_select'); } },
+      { name: 'Grow Selection', category: 'Select', shortcut: 'U~Y', action: () => this.withActivePoly(m => { m.growSelection(this.ctrl.mode); return true; }) },
+      { name: 'Invert Selection', category: 'Select', shortcut: 'U~I', action: () => this.withActivePoly(m => { m.invertSelection(this.ctrl.mode); return true; }) },
+      // Views & Shading
+      { name: 'Frame Selected', category: 'Camera', shortcut: 'O', action: () => this.ctrl.frameCamera(true) },
+      { name: 'Frame All', category: 'Camera', shortcut: 'H', action: () => this.ctrl.frameCamera(false) },
+      { name: '4-View Quad Layout', category: 'View', shortcut: 'F5', action: () => this.setLayout(this.renderer.layout === 'quad' ? 'persp' : 'quad') },
+      { name: 'Gouraud Shading (Lines)', category: 'Display', shortcut: 'N~B', action: () => this.setShading('gouraud_lines') },
+      { name: 'Gouraud Shading', category: 'Display', shortcut: 'N~A', action: () => this.setShading('gouraud') },
+      { name: 'Wireframe (Lines)', category: 'Display', shortcut: 'N~G', action: () => this.setShading('wireframe') },
+      { name: 'X-Ray Toggle', category: 'Display', action: () => { this.renderer.xRay = !this.renderer.xRay; this.refreshUI(); this.scheduleRender(); } },
+    ];
+  }
+
+  private renderCommanderModal(): void {
+    let mount = document.getElementById('c4d-commander-mount');
+    if (!this.showCommander) {
+      if (mount) mount.remove();
+      return;
+    }
+    if (!mount) {
+      mount = document.createElement('div');
+      mount.id = 'c4d-commander-mount';
+      document.body.appendChild(mount);
+    }
+
+    const q = this.commanderQuery.trim().toLowerCase();
+    const all = this.getCommanderEntries();
+    const filtered = q
+      ? all.filter(e => `${e.name} ${e.category} ${e.keywords ?? ''} ${e.shortcut ?? ''}`.toLowerCase().includes(q))
+      : all.slice(0, 14);
+    if (this.commanderIdx >= filtered.length) this.commanderIdx = Math.max(0, filtered.length - 1);
+
+    const existingInput = document.getElementById('c4d-commander-input') as HTMLInputElement | null;
+    if (!existingInput) {
+      mount.innerHTML = `
+        <div class="c4d-commander-backdrop" id="c4d-commander-backdrop">
+          <div class="c4d-commander">
+            <div class="c4d-commander-input-wrap">
+              ${ICONS.commander}
+              <input type="text" class="c4d-commander-input" id="c4d-commander-input" placeholder="Commander (Shift+C) — Befehl oder Objekt suchen..." autocomplete="off" />
+            </div>
+            <div class="c4d-commander-list" id="c4d-commander-list"></div>
+          </div>
+        </div>
+      `;
+      const backdrop = document.getElementById('c4d-commander-backdrop')!;
+      backdrop.onclick = e => {
+        if (e.target === backdrop) {
+          this.showCommander = false;
+          this.renderCommanderModal();
+        }
+      };
+      const inp = document.getElementById('c4d-commander-input') as HTMLInputElement;
+      inp.value = this.commanderQuery;
+      inp.oninput = () => {
+        this.commanderQuery = inp.value;
+        this.commanderIdx = 0;
+        this.renderCommanderModal();
+      };
+      inp.onkeydown = e => {
+        const curList = this.getCommanderEntries().filter(ent => {
+          const qq = this.commanderQuery.trim().toLowerCase();
+          return !qq || `${ent.name} ${ent.category} ${ent.keywords ?? ''} ${ent.shortcut ?? ''}`.toLowerCase().includes(qq);
+        });
+        const visible = this.commanderQuery.trim() ? curList : curList.slice(0, 14);
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          this.commanderIdx = (this.commanderIdx + 1) % Math.max(1, visible.length);
+          this.renderCommanderModal();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          this.commanderIdx = (this.commanderIdx - 1 + Math.max(1, visible.length)) % Math.max(1, visible.length);
+          this.renderCommanderModal();
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          const chosen = visible[this.commanderIdx];
+          this.showCommander = false;
+          this.renderCommanderModal();
+          if (chosen) {
+            chosen.action();
+            this.refreshUI();
+          }
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          this.showCommander = false;
+          this.renderCommanderModal();
+        }
+      };
+    }
+
+    const listEl = document.getElementById('c4d-commander-list');
+    if (listEl) {
+      listEl.innerHTML = filtered.length === 0
+        ? `<div style="padding:12px;color:var(--c4d-text-dim);text-align:center">Kein Befehl gefunden</div>`
+        : filtered.map((e, i) => `
+          <div class="c4d-commander-row ${i === this.commanderIdx ? 'active' : ''}" data-cmd-idx="${i}">
+            <span><span class="c4d-commander-cat">${e.category}</span>${e.name}</span>
+            ${e.shortcut ? `<span class="c4d-commander-key">${e.shortcut}</span>` : ''}
+          </div>
+        `).join('');
+      listEl.querySelectorAll('.c4d-commander-row').forEach(row => {
+        (row as HTMLElement).onclick = () => {
+          const idx = Number((row as HTMLElement).dataset.cmdIdx);
+          const chosen = filtered[idx];
+          this.showCommander = false;
+          this.renderCommanderModal();
+          if (chosen) {
+            chosen.action();
+            this.refreshUI();
+          }
+        };
+      });
+    }
+  }
+
+  // ---- Viewport HUD, Quad Labels, Draggable C4D Camera Icons, Hotkey Popup & Modals ----
 
   private renderViewportOverlays(): void {
     const parts: string[] = [];
 
-    // Quad Split Lines & Pane Labels
+    // Quad Split Lines
     if (this.renderer.layout === 'quad') {
       parts.push(`<div class="vp-quad-lines"><div class="vp-quad-h"></div><div class="vp-quad-v"></div></div>`);
     }
+
+    // Per-Pane Labels AND Cinema 4D's Signature 4 Draggable Viewport Corner Camera Icons!
+    const isQuad = this.renderer.layout === 'quad';
     for (const p of this.renderer.activePanes) {
       parts.push(`<div class="vp-pane-label" style="left:${p.x + 8}px;top:${p.y + 6}px">${p.cam.label}</div>`);
-    }
 
-    // Top-right C4D Viewport Corner Buttons (F1–F5 + Frame)
-    parts.push(`
-      <div class="vp-corner-controls">
-        <button class="vp-corner-btn ${this.renderer.layout === 'persp' ? 'active' : ''}" data-vp="persp" title="Perspective (F1)">F1</button>
-        <button class="vp-corner-btn ${this.renderer.layout === 'top' ? 'active' : ''}" data-vp="top" title="Top (F2)">F2</button>
-        <button class="vp-corner-btn ${this.renderer.layout === 'right' ? 'active' : ''}" data-vp="right" title="Right (F3)">F3</button>
-        <button class="vp-corner-btn ${this.renderer.layout === 'front' ? 'active' : ''}" data-vp="front" title="Front (F4)">F4</button>
-        <button class="vp-corner-btn ${this.renderer.layout === 'quad' ? 'active' : ''}" data-vp="quad" title="4-View Quad (F5)">F5</button>
-        <button class="vp-corner-btn" data-vp="frame" title="Frame Selected (O)">O</button>
-      </div>
-    `);
+      // Top-right of EVERY pane: [Pan] [Zoom] [Orbit] | [Frame O] [Quad/Maximize]
+      const barWidth = 136;
+      const barLeft = Math.max(p.x + 4, p.x + p.w - barWidth - 6);
+      const barTop = p.y + 5;
+      parts.push(`
+        <div class="vp-cam-bar" style="left:${barLeft}px;top:${barTop}px" data-cam-id="${p.cam.id}">
+          <button class="vp-cam-btn" data-cam-act="cam_pan" data-cam-id="${p.cam.id}" title="Kamera verschieben (Pan) — Button gedrückt halten &amp; ziehen (oder 1+LMB / MMB)">${ICONS.camPan}</button>
+          <button class="vp-cam-btn" data-cam-act="cam_zoom" data-cam-id="${p.cam.id}" title="Kamera zoomen — Button gedrückt halten &amp; ziehen (oder 2+LMB / Mausrad / Alt+RMB)">${ICONS.camZoom}</button>
+          <button class="vp-cam-btn ${p.cam.ortho ? 'disabled' : ''}" data-cam-act="cam_orbit" data-cam-id="${p.cam.id}" title="${p.cam.ortho ? 'Orthografische Ansicht (Ziehen verschiebt Kamera)' : 'Kamera drehen (Orbit) — Button gedrückt halten &amp; ziehen (oder 3+LMB / Alt+LMB)'}">${ICONS.camOrbit}</button>
+          <span class="vp-cam-sep"></span>
+          <button class="vp-cam-btn click-btn" data-cam-act="frame" data-cam-id="${p.cam.id}" title="Auswahl fokussieren (Frame Selected — O)" style="font-size:10px;font-weight:700">O</button>
+          <button class="vp-cam-btn click-btn ${isQuad ? 'active' : ''}" data-cam-act="toggle_quad" data-cam-id="${p.cam.id}" title="${isQuad ? 'Diese Ansicht maximieren (oder MMB-Klick / F5)' : '4-Ansichten Quad umschalten (oder MMB-Klick / F5)'}">${isQuad ? ICONS.camSingle : ICONS.camQuad}</button>
+        </div>
+      `);
+    }
 
     // Marquee Box
     if (this.ctrl.marquee) {
@@ -1893,6 +2435,19 @@ export class C4DApp {
     // Interactive Drag HUD
     if (this.ctrl.dragHudText) {
       parts.push(`<div class="vp-drag-hud">${this.ctrl.dragHudText}</div>`);
+    } else if (this.ctrl.liveLastOp?.kind === 'loop_cut') {
+      // Floating Cinema 4D Live Loop Cut HUD Slider!
+      const ts = this.ctrl.toolSettings;
+      const pct = Math.round(ts.loopCutOffset * 100);
+      parts.push(`
+        <div class="c4d-loopcut-hud" id="c4d-loopcut-hud">
+          <span style="color:#22d3ee;font-weight:700">LIVE LOOP CUT</span>
+          <label>Offset <input type="range" id="hud-lc-off" min="5" max="95" step="1" value="${pct}" /><span class="hud-val">${pct}%</span></label>
+          <label>Cuts <input type="range" id="hud-lc-cuts" min="1" max="10" step="1" value="${ts.loopCutCuts}" style="width:62px" /><span class="hud-val">${ts.loopCutCuts}</span></label>
+          <label><input type="checkbox" id="hud-lc-sym" ${ts.loopCutSymmetric ? 'checked' : ''} /> Sym</label>
+          <button class="mini-btn primary" id="hud-lc-done">Fertig (Esc)</button>
+        </div>
+      `);
     }
 
     // Toast
@@ -1907,6 +2462,28 @@ export class C4DApp {
         <div class="c4d-hotkey-popup" id="hotkey-popup">
           <div class="c4d-hotkey-title"><span>C4D Shortcut: ${this.hotkeyPrefix} ~ ...</span><span>ESC</span></div>
           ${opts.map(o => `<div class="c4d-hotkey-row" data-hk="${o.key}"><span class="c4d-hotkey-key">${o.key}</span><span>${o.label}</span></div>`).join('')}
+        </div>
+      `);
+    }
+
+    // Cinema 4D Right-Click Modeling Context Menu
+    if (this.ctxMenu) {
+      const items = this.getContextMenuItems();
+      const menuW = 225;
+      const menuH = Math.min(440, items.length * 26 + 34);
+      const left = Math.min(this.ctxMenu.x, Math.max(8, window.innerWidth - menuW - 8));
+      const top = Math.min(this.ctxMenu.y, Math.max(8, window.innerHeight - menuH - 8));
+      const hdr = this.ctrl.mode === 'model' ? 'Object Commands' : `Modeling (${this.ctrl.mode.toUpperCase()})`;
+      let itemIdx = 0;
+      const body = items.map(it => {
+        if (!it) return `<div class="c4d-ctx-sep"></div>`;
+        const idx = itemIdx++;
+        return `<button class="c4d-ctx-item" data-ctx-idx="${idx}"><span>${it.label}</span>${it.shortcut ? `<span class="shortcut">${it.shortcut}</span>` : ''}</button>`;
+      }).join('');
+      parts.push(`
+        <div class="c4d-ctx-menu" style="left:${left}px;top:${top}px">
+          <div class="c4d-ctx-header">${hdr}</div>
+          ${body}
         </div>
       `);
     }
@@ -1939,44 +2516,49 @@ export class C4DApp {
         <div class="c4d-modal-backdrop" id="shortcuts-modal">
           <div class="c4d-modal">
             <div class="c4d-modal-head">
-              <span>Cinema 4D Tastenkürzel &amp; Workflow — Kino 4D</span>
+              <span>Cinema 4D 2026 Tastenkürzel &amp; Workflow — Kino 4D</span>
               <button class="mini-btn" id="close-shortcuts">✕ Schließen</button>
             </div>
             <div class="c4d-modal-body">
               <div class="shortcut-group">
                 <h4>Kamera &amp; Viewport</h4>
-                <div class="shortcut-line"><span>Kamera verschieben (Pan)</span><kbd>1 + LMB</kbd></div>
-                <div class="shortcut-line"><span>Kamera Zoom</span><kbd>2 + LMB / Scroll</kbd></div>
-                <div class="shortcut-line"><span>Kamera drehen (Orbit)</span><kbd>3 + LMB / Alt+LMB</kbd></div>
+                <div class="shortcut-line"><span>Viewport-Icons oben rechts</span><kbd>Ziehen: Pan/Zoom/Orbit</kbd></div>
+                <div class="shortcut-line"><span>Kamera verschieben (Pan)</span><kbd>1+LMB / Alt+MMB</kbd></div>
+                <div class="shortcut-line"><span>Kamera Zoom</span><kbd>2+LMB / Alt+RMB / Rad</kbd></div>
+                <div class="shortcut-line"><span>Kamera drehen (Orbit am Cursor!)</span><kbd>3+LMB / Alt+LMB</kbd></div>
+                <div class="shortcut-line"><span>4-View Quad / Single Toggle</span><kbd>MMB-Klick / F5</kbd></div>
+                <div class="shortcut-line"><span>Persp / Top / Right / Front</span><kbd>F1 – F4</kbd></div>
                 <div class="shortcut-line"><span>Frame Selected / All</span><kbd>O / H</kbd></div>
-                <div class="shortcut-line"><span>Persp / Top / Right / Front / Quad</span><kbd>F1 – F5</kbd></div>
                 <div class="shortcut-line"><span>Shading (Gouraud / Lines / Wire)</span><kbd>N~A / N~B / N~G</kbd></div>
               </div>
               <div class="shortcut-group">
-                <h4>Transform &amp; Selektion</h4>
-                <div class="shortcut-line"><span>Move / Scale / Rotate</span><kbd>E / T / R</kbd></div>
-                <div class="shortcut-line"><span>Live / Rectangle Selection</span><kbd>9 / 0</kbd></div>
-                <div class="shortcut-line"><span>Loop / Ring Selection</span><kbd>U~L / U~B</kbd></div>
-                <div class="shortcut-line"><span>Grow / Shrink / Invert</span><kbd>U~Y / U~K / U~I</kbd></div>
-                <div class="shortcut-line"><span>World / Object Koordinaten</span><kbd>W</kbd></div>
-                <div class="shortcut-line"><span>Axis Modification (Pivot)</span><kbd>L</kbd></div>
+                <h4>Transform, Koordinaten &amp; Selektion</h4>
+                <div class="shortcut-line"><span>Move / Scale / Rotate (auch im Leeren!)</span><kbd>E / T / R</kbd></div>
+                <div class="shortcut-line"><span>Quantize-Snap beim Ziehen</span><kbd>Shift + Drag</kbd></div>
+                <div class="shortcut-line"><span>Schnell-Extrude / Duplizieren</span><kbd>Ctrl + Drag</kbd></div>
+                <div class="shortcut-line"><span>Live Select ↔ letztes Tool</span><kbd>Space</kbd></div>
+                <div class="shortcut-line"><span>Edge Loop / Connected Shell</span><kbd>Doppelklick</kbd></div>
+                <div class="shortcut-line"><span>Commander (Alle Befehle)</span><kbd>Shift + C</kbd></div>
+                <div class="shortcut-line"><span>Koordinaten: Formeln &amp; Abflachen</span><kbd>200/2 · Size=0</kbd></div>
               </div>
               <div class="shortcut-group">
                 <h4>Hard-Surface Modeling</h4>
+                <div class="shortcut-line"><span>Rechtsklick Modeling-Menü</span><kbd>RMB im Viewport</kbd></div>
                 <div class="shortcut-line"><span>Make Editable (Konvertieren)</span><kbd>C</kbd></div>
-                <div class="shortcut-line"><span>Extrude (Ziehen im Viewport!)</span><kbd>D oder M~T</kbd></div>
+                <div class="shortcut-line"><span>Extrude (Live + Slider)</span><kbd>D oder M~T</kbd></div>
                 <div class="shortcut-line"><span>Extrude Inner / Inset</span><kbd>I oder M~W</kbd></div>
                 <div class="shortcut-line"><span>Bevel (Kanten/Flächen/Punkte)</span><kbd>M~S</kbd></div>
-                <div class="shortcut-line"><span>Loop / Path Cut</span><kbd>K~L</kbd></div>
+                <div class="shortcut-line"><span>Loop Cut (Cursor + Mausrad Cuts)</span><kbd>K~L</kbd></div>
                 <div class="shortcut-line"><span>Plane Cut</span><kbd>K~J</kbd></div>
               </div>
               <div class="shortcut-group">
-                <h4>Topologie &amp; Generatoren</h4>
+                <h4>Topologie &amp; Szene</h4>
                 <div class="shortcut-line"><span>Bridge (2 Kanten / 2 Polys)</span><kbd>B</kbd></div>
-                <div class="shortcut-line"><span>Close Polygon Hole</span><kbd>M~D</kbd></div>
-                <div class="shortcut-line"><span>Dissolve / Weld</span><kbd>M~N / M~Q</kbd></div>
+                <div class="shortcut-line"><span>Close Hole / Dissolve / Weld</span><kbd>M~D / M~N / M~Q</kbd></div>
                 <div class="shortcut-line"><span>Subdivide / Optimize / Flip N.</span><kbd>U~S / U~O / U~R</kbd></div>
-                <div class="shortcut-line"><span>Generator (SDS/Sym) An/Aus</span><kbd>Q</kbd></div>
+                <div class="shortcut-line"><span>Objekte gruppieren (Null)</span><kbd>Alt + G</kbd></div>
+                <div class="shortcut-line"><span>Generator (SDS/Sym/Boole) An/Aus</span><kbd>Q</kbd></div>
+                <div class="shortcut-line"><span>Axis Modification / World-Obj</span><kbd>L / W</kbd></div>
                 <div class="shortcut-line"><span>Undo / Redo</span><kbd>Ctrl+Z / Ctrl+Y</kbd></div>
               </div>
             </div>
@@ -1987,13 +2569,71 @@ export class C4DApp {
 
     this.overlayLayer.innerHTML = parts.join('');
 
-    this.overlayLayer.querySelectorAll('.vp-corner-btn').forEach(b => {
-      (b as HTMLElement).onclick = () => {
-        const vp = (b as HTMLElement).dataset.vp!;
-        if (vp === 'frame') this.ctrl.frameCamera(true);
-        else this.setLayout(vp as ViewLayout);
-      };
+    // Bind Cinema 4D's 4 Draggable Viewport Corner Camera Buttons on EVERY pane!
+    this.overlayLayer.querySelectorAll('.vp-cam-btn').forEach(b => {
+      const el = b as HTMLElement;
+      const act = el.dataset.camAct!;
+      const camId = el.dataset.camId as CameraState['id'];
+      if (act === 'cam_pan' || act === 'cam_zoom' || act === 'cam_orbit') {
+        el.onpointerdown = e => {
+          this.ctrl.startIconCameraDrag(act, camId, e);
+        };
+      } else if (act === 'frame') {
+        el.onclick = e => {
+          e.stopPropagation();
+          this.ctrl.frameCamera(true);
+        };
+      } else if (act === 'toggle_quad') {
+        el.onclick = e => {
+          e.stopPropagation();
+          this.setLayout(this.renderer.layout === 'quad' ? camId : 'quad');
+        };
+      }
     });
+
+    // Bind Floating Live Loop Cut HUD controls
+    const hudOff = document.getElementById('hud-lc-off') as HTMLInputElement | null;
+    if (hudOff) {
+      hudOff.oninput = () => {
+        this.ctrl.toolSettings.loopCutOffset = Number(hudOff.value) / 100;
+        this.ctrl.reapplyLiveLastOp();
+      };
+    }
+    const hudCuts = document.getElementById('hud-lc-cuts') as HTMLInputElement | null;
+    if (hudCuts) {
+      hudCuts.oninput = () => {
+        this.ctrl.toolSettings.loopCutCuts = Number(hudCuts.value);
+        this.ctrl.reapplyLiveLastOp();
+      };
+    }
+    const hudSym = document.getElementById('hud-lc-sym') as HTMLInputElement | null;
+    if (hudSym) {
+      hudSym.onchange = () => {
+        this.ctrl.toolSettings.loopCutSymmetric = hudSym.checked;
+        this.ctrl.reapplyLiveLastOp();
+      };
+    }
+    const hudDone = document.getElementById('hud-lc-done');
+    if (hudDone) {
+      hudDone.onclick = () => {
+        this.ctrl.clearLiveLastOp();
+        this.refreshUI();
+      };
+    }
+
+    // Bind Right-Click Context Menu items
+    if (this.ctxMenu) {
+      const clickableItems = this.getContextMenuItems().filter((x): x is NonNullable<typeof x> => x !== null);
+      this.overlayLayer.querySelectorAll('.c4d-ctx-item').forEach(btn => {
+        (btn as HTMLElement).onclick = e => {
+          e.stopPropagation();
+          const idx = Number((btn as HTMLElement).dataset.ctxIdx);
+          this.ctxMenu = null;
+          clickableItems[idx]?.action();
+          this.refreshUI();
+        };
+      });
+    }
 
     if (this.hotkeyPrefix) {
       const opts = this.getHotkeyOptions(this.hotkeyPrefix);
@@ -2016,5 +2656,7 @@ export class C4DApp {
     if (backdrop) {
       backdrop.onclick = e => { if (e.target === backdrop) { this.showShortcutsModal = false; this.renderViewportOverlays(); } };
     }
+
+    this.renderCommanderModal();
   }
 }

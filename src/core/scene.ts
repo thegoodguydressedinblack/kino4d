@@ -666,6 +666,48 @@ export class SceneManager {
     return node;
   }
 
+  /** Cinema 4D Alt+G: Group selected objects under a Null positioned at their average center */
+  groupSelectedNodes(): SceneNode | null {
+    const selected = Array.from(this.selectedNodeIds)
+      .map(id => this.nodes.get(id)!)
+      .filter(Boolean);
+    if (selected.length === 0) return null;
+    this.pushUndo();
+    const avg: Vec3 = [0, 0, 0];
+    for (const n of selected) {
+      const wp = m4TransformPoint(this.getWorldMatrix(n), [0, 0, 0]);
+      avg[0] += wp[0]; avg[1] += wp[1]; avg[2] += wp[2];
+    }
+    avg[0] /= selected.length; avg[1] /= selected.length; avg[2] /= selected.length;
+    const grp = this.createBaseNode('null', 'Null', avg);
+    this.nodes.set(grp.id, grp);
+    this.rootIds.push(grp.id);
+    for (const n of selected) {
+      const wp = m4TransformPoint(this.getWorldMatrix(n), [0, 0, 0]);
+      this.attachChild(grp, n);
+      n.pos = [wp[0] - avg[0], wp[1] - avg[1], wp[2] - avg[2]];
+    }
+    this.selectedNodeIds = new Set([grp.id]);
+    this.notify();
+    return grp;
+  }
+
+  /** Cinema 4D Reset Transform (PSR): resets Position, Rotation, and Scale to defaults */
+  resetTransform(): boolean {
+    const selected = Array.from(this.selectedNodeIds)
+      .map(id => this.nodes.get(id)!)
+      .filter(Boolean);
+    if (selected.length === 0) return false;
+    this.pushUndo();
+    for (const n of selected) {
+      n.pos = [0, 0, 0];
+      n.rot = [0, 0, 0];
+      n.scale = [1, 1, 1];
+    }
+    this.notify();
+    return true;
+  }
+
   /** Cinema 4D "Make Editable" (C) — converts Primitive/Generator to PolyMesh, or Parametric Spline to Editable Spline! */
   makeEditable(nodeId?: string): boolean {
     const target = nodeId ? this.nodes.get(nodeId) : this.getActiveNode();

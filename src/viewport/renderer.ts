@@ -59,6 +59,7 @@ export interface OverlayState {
   hoverPointPosition: Vec3 | null;
   loopCutSegments: Float32Array | null;
   splinePenPoints: Vec3[] | null;
+  cameraPivotCross: Vec3 | null;
   axisEditMode: boolean;
 }
 
@@ -818,6 +819,20 @@ export class ViewportRenderer {
           this.drawFlat(gl.LINES, new Float32Array(segs), pane.viewProj, [0.22, 0.92, 0.98, 1.0]);
         }
         this.drawFlat(gl.POINTS, ptFlat, pane.viewProj, [1.0, 0.72, 0.16, 1.0], 8.0);
+        gl.enable(gl.DEPTH_TEST);
+      }
+
+      // 3c. Cinema 4D Yellow Cross (+) at 3D Camera Orbit/Zoom Cursor Pivot!
+      if (overlay.cameraPivotCross) {
+        const p = overlay.cameraPivotCross;
+        const s = this.getGizmoWorldScale(pane, p) * 0.22;
+        const cross = new Float32Array([
+          p[0] - s, p[1], p[2], p[0] + s, p[1], p[2],
+          p[0], p[1] - s, p[2], p[0], p[1] + s, p[2],
+          p[0], p[1], p[2] - s, p[0], p[1], p[2] + s,
+        ]);
+        gl.disable(gl.DEPTH_TEST);
+        this.drawFlat(gl.LINES, cross, pane.viewProj, [1.0, 0.88, 0.12, 1.0]);
         gl.enable(gl.DEPTH_TEST);
       }
 

@@ -51,8 +51,8 @@ input[type="text"], input[type="number"], select {
 /* Main C4D Shell Grid */
 .c4d-shell {
   display: grid;
-  grid-template-rows: 26px 36px 1fr 164px;
-  grid-template-columns: 44px 1fr 296px;
+  grid-template-rows: 26px 36px 1fr 166px;
+  grid-template-columns: 44px 1fr 300px;
   width: 100%;
   height: 100%;
   background: var(--c4d-border);
@@ -366,42 +366,124 @@ input[type="text"], input[type="number"], select {
   position: absolute;
   font-size: 11px;
   font-weight: 600;
-  color: rgba(214, 218, 226, 0.78);
-  background: rgba(20, 22, 26, 0.55);
+  color: rgba(226, 232, 240, 0.88);
+  background: rgba(20, 22, 26, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.08);
   padding: 2px 7px;
   border-radius: 3px;
   pointer-events: none;
   letter-spacing: 0.02em;
+  z-index: 9;
 }
 
-.vp-corner-controls {
+/* Authentic Cinema 4D Per-Pane Draggable Camera Controls (Top-Right of EVERY viewport pane!) */
+.vp-cam-bar {
   position: absolute;
-  top: 6px;
-  right: 8px;
-  display: flex;
-  gap: 3px;
-  z-index: 10;
-}
-
-.vp-corner-btn {
-  width: 24px;
-  height: 22px;
   display: flex;
   align-items: center;
-  justify-content: center;
-  background: rgba(27, 29, 34, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 3px;
-  cursor: pointer;
-  color: var(--c4d-text);
-  font-size: 10px;
-  font-weight: 600;
+  gap: 2px;
+  padding: 2px;
+  background: rgba(22, 24, 29, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 4px;
+  z-index: 12;
+  backdrop-filter: blur(4px);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
-.vp-corner-btn:hover, .vp-corner-btn.active {
+.vp-cam-btn {
+  width: 24px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  color: #cbd5e1;
+  cursor: grab;
+  padding: 0;
+  transition: background 0.1s, color 0.1s, border-color 0.1s;
+}
+
+.vp-cam-btn:hover {
+  background: rgba(59, 130, 246, 0.28);
+  border-color: rgba(96, 165, 250, 0.6);
+  color: #fff;
+}
+
+.vp-cam-btn:active,
+.vp-cam-btn.dragging {
+  cursor: grabbing;
   background: var(--c4d-accent);
+  border-color: #93c5fd;
+  color: #fff;
+}
+
+.vp-cam-btn.click-btn {
+  cursor: pointer;
+}
+
+.vp-cam-btn.active {
+  background: var(--c4d-accent-soft);
   border-color: var(--c4d-accent);
   color: #fff;
+}
+
+.vp-cam-btn.disabled {
+  opacity: 0.42;
+}
+
+.vp-cam-btn svg {
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+}
+
+.vp-cam-sep {
+  width: 1px;
+  height: 14px;
+  background: rgba(255, 255, 255, 0.14);
+  margin: 0 1px;
+}
+
+/* Floating Live Loop Cut HUD (Cinema 4D interactive edge cut slider) */
+.c4d-loopcut-hud {
+  position: absolute;
+  top: 38px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(22, 26, 33, 0.94);
+  border: 1px solid #22d3ee;
+  border-radius: 5px;
+  padding: 6px 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  z-index: 24;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  font-size: 11px;
+  color: #e2e8f0;
+}
+
+.c4d-loopcut-hud label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.c4d-loopcut-hud input[type="range"] {
+  width: 96px;
+  accent-color: #22d3ee;
+}
+
+.c4d-loopcut-hud .hud-val {
+  font-family: var(--c4d-mono);
+  color: #67e8f9;
+  min-width: 34px;
+  text-align: right;
 }
 
 .vp-hud {
@@ -479,6 +561,156 @@ input[type="text"], input[type="number"], select {
   z-index: 15;
 }
 
+/* Cinema 4D Right-Click Modeling Context Menu */
+.c4d-ctx-menu {
+  position: fixed;
+  min-width: 215px;
+  background: #23262c;
+  border: 1px solid #484f5c;
+  border-radius: 5px;
+  padding: 4px 0;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72);
+  z-index: 220;
+}
+
+.c4d-ctx-header {
+  padding: 4px 12px 5px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #93c5fd;
+  border-bottom: 1px solid var(--c4d-border-light);
+  margin-bottom: 3px;
+}
+
+.c4d-ctx-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  background: transparent;
+  border: none;
+  padding: 5px 12px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--c4d-text);
+  font-size: 12px;
+}
+
+.c4d-ctx-item:hover {
+  background: var(--c4d-accent);
+  color: #fff;
+}
+
+.c4d-ctx-item .shortcut {
+  font-family: var(--c4d-mono);
+  font-size: 10px;
+  color: var(--c4d-text-dim);
+  margin-left: 14px;
+}
+
+.c4d-ctx-item:hover .shortcut {
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.c4d-ctx-sep {
+  height: 1px;
+  background: var(--c4d-border-light);
+  margin: 3px 8px;
+}
+
+/* Cinema 4D Shift+C Commander Quick Search */
+.c4d-commander-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.42);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 108px;
+  z-index: 240;
+}
+
+.c4d-commander {
+  width: 440px;
+  max-width: 92vw;
+  background: #22252b;
+  border: 1px solid var(--c4d-accent);
+  border-radius: 6px;
+  box-shadow: 0 20px 52px rgba(0, 0, 0, 0.78);
+  overflow: hidden;
+}
+
+.c4d-commander-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: #1b1d22;
+  border-bottom: 1px solid var(--c4d-border-light);
+}
+
+.c4d-commander-input-wrap svg {
+  width: 15px;
+  height: 15px;
+  color: #60a5fa;
+  flex-shrink: 0;
+}
+
+.c4d-commander-input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #fff;
+  font-size: 13px;
+}
+
+.c4d-commander-list {
+  max-height: 290px;
+  overflow-y: auto;
+  padding: 4px 0;
+}
+
+.c4d-commander-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--c4d-text);
+}
+
+.c4d-commander-row.active,
+.c4d-commander-row:hover {
+  background: var(--c4d-accent);
+  color: #fff;
+}
+
+.c4d-commander-cat {
+  font-size: 10px;
+  color: var(--c4d-text-dim);
+  margin-right: 8px;
+  text-transform: uppercase;
+}
+
+.c4d-commander-row.active .c4d-commander-cat,
+.c4d-commander-row:hover .c4d-commander-cat {
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.c4d-commander-key {
+  font-family: var(--c4d-mono);
+  font-size: 10px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 3px;
+  padding: 1px 5px;
+  color: #fde68a;
+}
+
 /* Cinema 4D Two-Key Hotkey Popup (M~, U~, K~, N~) */
 .c4d-hotkey-popup {
   position: absolute;
@@ -529,65 +761,190 @@ input[type="text"], input[type="number"], select {
   color: #fde68a;
 }
 
-/* 5. Bottom Area: Coordinate Manager + Material Manager */
+/* 5. Bottom Area: Authentic Cinema 4D Coordinate Manager (left) + Material Manager (right) */
 .c4d-bottom {
   grid-row: 4 / 5;
   grid-column: 2 / 3;
   display: grid;
-  grid-template-rows: 34px 1fr;
+  grid-template-columns: 446px 1fr;
   gap: 1px;
   background: var(--c4d-border);
   min-width: 0;
+  min-height: 0;
 }
 
-.c4d-coord-bar {
+.c4d-coord-manager {
   background: var(--c4d-bg-panel);
   display: flex;
-  align-items: center;
-  padding: 0 8px;
-  gap: 10px;
-  overflow-x: auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
 }
 
-.coord-group {
+.coord-mode-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(59, 130, 246, 0.2);
+  color: #93c5fd;
+  border: 1px solid rgba(59, 130, 246, 0.4);
+}
+
+.coord-mode-pill.comp {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.coord-grid {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr 52px;
+  gap: 7px;
+  padding: 6px 8px;
+  align-items: stretch;
+  min-height: 0;
+}
+
+.coord-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.coord-col-head {
+  height: 22px;
   display: flex;
   align-items: center;
-  gap: 4px;
-}
-
-.coord-lbl {
-  font-family: var(--c4d-mono);
   font-size: 11px;
-  color: var(--c4d-text-dim);
-  width: 24px;
-  text-align: right;
+  font-weight: 600;
+  color: #b4bece;
 }
 
-.coord-lbl.x { color: #f87171; }
-.coord-lbl.y { color: #4ade80; }
-.coord-lbl.z { color: #60a5fa; }
-
-.coord-input {
-  width: 58px;
-  height: 22px;
+.coord-col-select {
+  width: 100%;
+  height: 21px;
   background: var(--c4d-bg-input);
   border: 1px solid var(--c4d-border-light);
   border-radius: 3px;
-  padding: 0 5px;
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--c4d-text);
+  cursor: pointer;
+}
+
+.coord-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+}
+
+.coord-scrub-lbl {
+  width: 16px;
+  font-family: var(--c4d-mono);
+  font-size: 11px;
+  font-weight: 700;
+  text-align: center;
+  cursor: ns-resize;
+  border-radius: 2px;
+  padding: 2px 0;
+  flex-shrink: 0;
+}
+
+.coord-scrub-lbl:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.coord-scrub-lbl.x { color: #f87171; }
+.coord-scrub-lbl.y { color: #4ade80; }
+.coord-scrub-lbl.z { color: #60a5fa; }
+
+.coord-input-wrap {
+  flex: 1;
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.coord-input {
+  width: 100%;
+  height: 23px;
+  background: var(--c4d-bg-input);
+  border: 1px solid var(--c4d-border-light);
+  border-radius: 3px;
+  padding: 0 20px 0 5px;
   font-family: var(--c4d-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+  text-align: right;
 }
 
 .coord-input:focus {
   outline: none;
   border-color: var(--c4d-accent);
+  background: #171a20;
+}
+
+.coord-input.dirty {
+  border-color: var(--c4d-orange);
+  color: #fde68a;
+}
+
+.coord-input:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.coord-unit {
+  position: absolute;
+  right: 4px;
+  font-size: 9px;
+  font-family: var(--c4d-mono);
+  color: var(--c4d-text-dim);
+  pointer-events: none;
+}
+
+.coord-apply-col {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 4px;
+  padding-top: 26px;
+}
+
+.coord-apply-btn {
+  flex: 1;
+  background: var(--c4d-bg-hover);
+  border: 1px solid var(--c4d-border-light);
+  border-radius: 4px;
+  color: var(--c4d-text);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.1s, border-color 0.1s;
+}
+
+.coord-apply-btn:hover {
+  background: var(--c4d-accent);
+  border-color: var(--c4d-accent);
+  color: #fff;
+}
+
+.coord-apply-btn.dirty {
+  background: rgba(245, 158, 11, 0.25);
+  border-color: var(--c4d-orange);
+  color: #fde68a;
 }
 
 .c4d-mat-manager {
   background: var(--c4d-bg-panel);
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
 }
 
