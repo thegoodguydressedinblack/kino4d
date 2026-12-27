@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 5173",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && mkdir -p docs && cp dist/index.html docs/index.html",
     "preview": "vite preview --host 0.0.0.0 --port 4173"
   },
   "devDependencies": {
